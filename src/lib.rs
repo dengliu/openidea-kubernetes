@@ -20,8 +20,8 @@ pub mod kubectl;
 pub mod manifest;
 
 use intelligence::{
-    ProjectIndex, completions_at, definitions_at, inspect_document, line_markers_for,
-    normalize_slashes, project_of,
+    ProjectIndex, completions_at, definitions_at, inspect_document, is_relevant_watched_path,
+    line_markers_for, normalize_slashes, project_of,
 };
 use kubectl::{
     ActiveWatchStream, ClusterSnapshot, FetchOptions, KubeConfigState, ParsedWatchFrame,
@@ -55,6 +55,21 @@ const PAGE_HTML: &str = include_str!("page.html");
 const MAX_SAFE_VIEW_BYTES: usize = 6 * 1024 * 1024;
 /// Maximum cached resources embedded in initial `Body::Html` so `PAGE_HTML` never exceeds `MAX_HTML` (4 MiB).
 const MAX_INITIAL_HTML_RESOURCES: usize = 500;
+/// Path globs for K8s / Helm / Kustomize file event subscriptions (deliberately excludes `**/*.json`
+/// to avoid waking the plugin on unrelated JSON writes in large multi-repo workspaces).
+const WATCHED_FILE_GLOBS: &[&str] = &[
+    "**/*.yaml",
+    "**/*.yml",
+    "**/*.tpl",
+    "**/Kustomization",
+    "**/.helmignore",
+    "**/NOTES.txt",
+    "**/Chart.lock",
+    "**/requirements.lock",
+    "**/values.schema.json",
+    "**/*.kubeconfig",
+    "**/kubeconfig",
+];
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1009,6 +1024,9 @@ impl KubernetesPlugin {
                 let snap = self.snapshot.clone().unwrap_or_default();
                 self.index_mut(project.as_ref(), None)
                     .ensure(project.as_ref(), None);
+                if let Some(ref p) = project {
+                    self.publish_project_icons(p);
+                }
                 let empty = ProjectIndex::default();
                 let idx = self.index_for(project.as_ref(), None).unwrap_or(&empty);
                 let ws = workspace_manifests_json(idx, &root);
@@ -2410,24 +2428,82 @@ impl KubernetesPlugin {
         let _ = host::set_file_icons(&Self::icon_set_id(&norm_root), &items);
     }
 
-    /// Scans all open projects and publishes their Kubernetes / Helm / Kustomize file & folder icons.
+    /// Scans open projects within a shared budget and publishes their Kubernetes / Helm / Kustomize file & folder icons.
     pub fn sync_all_project_icons(&mut self) {
         let Ok(projects) = host::projects() else {
             return;
         };
+        let started = std::time::Instant::now();
+        let total_budget = std::time::Duration::from_millis(600);
         let mut open_keys = std::collections::BTreeSet::new();
         for proj in projects {
             let key = Self::project_index_key(Some(&proj), None);
             open_keys.insert(key);
+            let remaining = total_budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                continue;
+            }
             {
                 let idx = self.index_mut(Some(&proj), None);
                 idx.invalidate();
-                idx.ensure(Some(&proj), None);
+                idx.ensure_with_budget(Some(&proj), None, remaining, false);
             }
             self.publish_project_icons(&proj);
         }
         self.indices
             .retain(|k, _| k.starts_with("standalone:") || open_keys.contains(k));
+    }
+
+    fn apply_files_changed_event(&mut self, data: &str, ctx: &Invocation) {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct FilesChangedPayload {
+            project: Option<String>,
+            created: Vec<String>,
+            modified: Vec<String>,
+            removed: Vec<String>,
+        }
+
+        let Ok(payload) = serde_json::from_str::<FilesChangedPayload>(data) else {
+            return;
+        };
+        if payload.created.is_empty() && payload.modified.is_empty() && payload.removed.is_empty() {
+            return;
+        }
+
+        let target_project = payload
+            .project
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|raw_root| {
+                let want = normalize_slashes(raw_root).trim_end_matches('/').to_owned();
+                host::projects().ok()?.into_iter().find(|p| {
+                    p.root()
+                        .is_ok_and(|r| normalize_slashes(&r).trim_end_matches('/') == want)
+                })
+            })
+            .or_else(|| ctx.project())
+            .or_else(|| {
+                payload
+                    .created
+                    .iter()
+                    .chain(payload.modified.iter())
+                    .chain(payload.removed.iter())
+                    .find_map(|p| project_of(p))
+            });
+
+        let Some(project) = target_project else {
+            return;
+        };
+        let changed = self.index_mut(Some(&project), None).apply_file_changes(
+            &project,
+            &payload.created,
+            &payload.modified,
+            &payload.removed,
+        );
+        if changed {
+            self.publish_project_icons(&project);
+        }
     }
 }
 
@@ -2435,24 +2511,9 @@ impl Plugin for KubernetesPlugin {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
         let cfg = KubeConfigState::load();
         self.update_status_bar(&cfg);
-        let _ = host::subscribe_paths(
-            "files-changed",
-            &[
-                "**/*.yaml",
-                "**/*.yml",
-                "**/*.tpl",
-                "**/Kustomization",
-                "**/.helmignore",
-                "**/NOTES.txt",
-                "**/Chart.lock",
-                "**/requirements.lock",
-                "**/values.schema.json",
-                "**/*.kubeconfig",
-                "**/kubeconfig",
-                "**/*.json",
-            ],
-        );
-        self.sync_all_project_icons();
+        let _ = host::subscribe_paths("files-changed", WATCHED_FILE_GLOBS);
+        let _ = host::subscribe_paths("file-opened", WATCHED_FILE_GLOBS);
+        let _ = host::subscribe_paths("file-saved", WATCHED_FILE_GLOBS);
         Ok(())
     }
 
@@ -2605,13 +2666,23 @@ impl Plugin for KubernetesPlugin {
         }
     }
 
-    fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        let has_work = events.iter().any(|event| match event {
+            Event::FileOpened(path) | Event::FileSaved(path) => is_relevant_watched_path(path),
+            Event::Other { kind, .. } => kind == "files-changed",
+            _ => false,
+        });
+        if !has_work {
+            return;
+        }
         let _task = host::begin_task("Kubernetes: Inspecting manifest", false);
         let validate_on_save = host::setting_bool("validateOnSave").unwrap_or(true);
-        let mut needs_full_icon_resync = false;
         for event in events {
             match event {
                 Event::FileOpened(path) | Event::FileSaved(path) => {
+                    if !is_relevant_watched_path(path) {
+                        continue;
+                    }
                     if path.ends_with(".yaml") || path.ends_with(".yml") {
                         if validate_on_save {
                             let _ = self.check_and_publish(path, false);
@@ -2622,18 +2693,20 @@ impl Plugin for KubernetesPlugin {
                                 .ensure(Some(&project), Some((path, &text)));
                             self.publish_project_icons(&project);
                         }
-                    } else {
-                        needs_full_icon_resync = true;
+                    } else if let Some(project) = project_of(path) {
+                        let changed = self
+                            .index_mut(Some(&project), Some(path))
+                            .apply_file_changes(&project, &[], std::slice::from_ref(path), &[]);
+                        if changed {
+                            self.publish_project_icons(&project);
+                        }
                     }
                 }
-                Event::Other { kind, .. } if kind == "files-changed" => {
-                    needs_full_icon_resync = true;
+                Event::Other { kind, data } if kind == "files-changed" => {
+                    self.apply_files_changed_event(data, ctx);
                 }
                 _ => {}
             }
-        }
-        if needs_full_icon_resync {
-            self.sync_all_project_icons();
         }
     }
 }
@@ -2861,7 +2934,7 @@ impl Providers for KubernetesPlugin {
         let proj = project_of(&doc.path);
         let mut items = {
             let idx = self.index_mut(proj.as_ref(), Some(&doc.path));
-            idx.ensure(proj.as_ref(), Some((&doc.path, &doc.text)));
+            idx.ensure_for_provider(proj.as_ref(), Some((&doc.path, &doc.text)));
             let parsed = idx
                 .files
                 .get(&normalize_slashes(&doc.path))
@@ -2961,7 +3034,7 @@ impl Providers for KubernetesPlugin {
         let warn_resources = host::setting_bool("warnMissingResources").unwrap_or(true);
         let issues = {
             let idx = self.index_mut(proj.as_ref(), Some(&doc.path));
-            idx.ensure(proj.as_ref(), Some((&doc.path, &doc.text)));
+            idx.ensure_for_provider(proj.as_ref(), Some((&doc.path, &doc.text)));
             let parsed = idx
                 .files
                 .get(&normalize_slashes(&doc.path))
@@ -2998,7 +3071,7 @@ impl Providers for KubernetesPlugin {
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
         let proj = project_of(&doc.path);
         let idx = self.index_mut(proj.as_ref(), Some(&doc.path));
-        idx.ensure(proj.as_ref(), Some((&doc.path, &doc.text)));
+        idx.ensure_for_provider(proj.as_ref(), Some((&doc.path, &doc.text)));
         let parsed = idx
             .files
             .get(&normalize_slashes(&doc.path))
@@ -3010,7 +3083,7 @@ impl Providers for KubernetesPlugin {
     fn line_markers(&mut self, doc: &Document) -> Vec<LineMarker> {
         let proj = project_of(&doc.path);
         let idx = self.index_mut(proj.as_ref(), Some(&doc.path));
-        idx.ensure(proj.as_ref(), Some((&doc.path, &doc.text)));
+        idx.ensure_for_provider(proj.as_ref(), Some((&doc.path, &doc.text)));
         let parsed = idx
             .files
             .get(&normalize_slashes(&doc.path))
@@ -3030,19 +3103,14 @@ impl Views for KubernetesPlugin {
         if view != VIEW_ID {
             return Err(Error::NotFound(view.into()));
         }
-        // Only load kubeconfig contexts & workspace manifests synchronously during initial render
-        // so the tool window opens immediately and never times out; the page then requests
-        // live cluster resources via `postMessage({op: "refresh"})` inside a background Task.
+        // Keep initial render non-blocking (never run full-project `find_files` scans inside
+        // `render`, which shares the 5s sync timeout); the page immediately posts `{"op":"init"}`
+        // under a background Task to warm workspace manifests and live cluster state.
         let project = resolve_project(ctx).ok();
         let root = project
             .as_ref()
             .and_then(|p| p.root().ok())
             .unwrap_or_default();
-        self.index_mut(project.as_ref(), None)
-            .ensure(project.as_ref(), None);
-        if let Some(ref p) = project {
-            self.publish_project_icons(p);
-        }
         let mut cfg = KubeConfigState::load();
         if let Some(ref p) = project {
             self.ensure_catalog_loaded(p, &mut cfg);
@@ -5076,6 +5144,12 @@ aks-gpu-002   Ready,SchedulingDisabled   control-plane   31d   v1.31.2   10.10.1
             .activate(&host.context("dengliu.kubernetes"))
             .unwrap();
 
+        // `activate()` must not scan the workspace synchronously (keeps startup well under 5s).
+        assert!(plugin.indices.is_empty());
+        assert!(host.file_icons().is_empty());
+
+        plugin.sync_all_project_icons();
+
         let icons: std::collections::BTreeMap<String, String> = host
             .file_icons()
             .into_iter()
@@ -5217,6 +5291,115 @@ aks-gpu-002   Ready,SchedulingDisabled   control-plane   31d   v1.31.2   10.10.1
                 .then_some(v.as_str())),
             Some("kubernetes")
         );
+
+        // Removing the manifest via `files-changed` drops its icon incrementally without rescanning
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "files-changed".into(),
+                data: r#"{"created":[],"modified":[],"removed":["podinfo/flux/kustomization-sync.yaml"]}"#.into(),
+            }],
+            &host.invocation(),
+        );
+        assert!(
+            !host
+                .file_icons()
+                .iter()
+                .any(|((_, path), _)| path.ends_with("/podinfo/flux/kustomization-sync.yaml"))
+        );
+    }
+
+    #[test]
+    fn activate_skips_workspace_scans_and_events_ignore_unrelated_files_and_other_projects() {
+        let host = MockHost::install();
+        host.set_project_root(Some("/project-a"));
+        host.add_project("/project-b");
+        host.add_file("/project-a/src/main.rs", "fn main() {}\n");
+        host.add_file("/project-a/package.json", "{}\n");
+        host.add_file(
+            "/project-b/deploy.yaml",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n",
+        );
+
+        let mut plugin = KubernetesPlugin::default();
+        plugin
+            .activate(&host.context("dengliu.kubernetes"))
+            .unwrap();
+
+        // 1. Activation must never scan open projects.
+        assert!(plugin.indices.is_empty());
+
+        // 2. Opening or saving unrelated non-K8s files must be a complete no-op.
+        plugin.handle_events(
+            &[
+                Event::FileOpened("/project-a/src/main.rs".into()),
+                Event::FileSaved("/project-a/package.json".into()),
+            ],
+            &host.invocation(),
+        );
+        assert!(plugin.indices.is_empty());
+        assert!(host.file_icons().is_empty());
+
+        // 3. `files-changed` for `/project-a` updates only `/project-a` incrementally without touching `/project-b`.
+        host.add_file(
+            "/project-a/charts/demo/Chart.yaml",
+            "apiVersion: v2\nname: demo\nversion: 1.0.0\n",
+        );
+        host.add_file("/project-a/charts/demo/Chart.lock", "dependencies: []\n");
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "files-changed".into(),
+                data: r#"{"project":"/project-a","created":["/project-a/charts/demo/Chart.yaml"],"modified":[],"removed":[]}"#.into(),
+            }],
+            &host.invocation(),
+        );
+        assert!(plugin.indices.contains_key("/project-a"));
+        assert!(
+            !plugin.indices.contains_key("/project-b"),
+            "incremental files-changed for /project-a must not scan /project-b"
+        );
+        assert!(
+            host.file_icons()
+                .iter()
+                .any(|((_, p), (ic, _))| p == "/project-a/charts/demo" && ic == "helm-chart-dir")
+        );
+        assert!(host.file_icons().iter().any(|((_, p), (ic, _))| p
+            == "/project-a/charts/demo/Chart.lock"
+            && ic == "helm-chart"));
+
+        // 4. Removing `Chart.yaml` clears the `helm-chart-dir` icon incrementally.
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "files-changed".into(),
+                data: r#"{"project":"/project-a","created":[],"modified":[],"removed":["/project-a/charts/demo/Chart.yaml"]}"#.into(),
+            }],
+            &host.invocation(),
+        );
+        assert!(
+            !host
+                .file_icons()
+                .iter()
+                .any(|((_, p), _)| p == "/project-a/charts/demo")
+        );
+
+        // 5. Zero-budget `ensure_with_budget` skips `find_files` while still overlaying `current_doc` + adjacent Chart.yaml.
+        host.add_file(
+            "/project-b/chart/Chart.yaml",
+            "apiVersion: v2\nname: b-chart\nversion: 1.0.0\n",
+        );
+        host.add_file("/project-b/chart/values.yaml", "replicaCount: 3\n");
+        let tpl = "replicas: {{ .Values.replicaCount }}\n";
+        let proj_b = project_of("/project-b/chart/templates/deploy.yaml").unwrap();
+        let idx_b = plugin.index_mut(Some(&proj_b), None);
+        idx_b.ensure_with_budget(
+            Some(&proj_b),
+            Some(("/project-b/chart/templates/deploy.yaml", tpl)),
+            std::time::Duration::ZERO,
+            true,
+        );
+        assert!(idx_b.built_at.is_some());
+        assert!(!idx_b.files.contains_key("/project-b/deploy.yaml"));
+        assert!(idx_b.files.contains_key("/project-b/chart/Chart.yaml"));
+        assert!(idx_b.files.contains_key("/project-b/chart/values.yaml"));
     }
 
     #[test]
@@ -5713,8 +5896,10 @@ spec:
             .activate(&host.context("dengliu.kubernetes"))
             .unwrap();
 
-        // 1. Both open projects were warmed into isolated indices during `activate()`,
+        // 1. `activate()` stays lazy; explicit/on-demand sync warms projects into isolated indices,
         //    and icons publish cleanly for whichever window is active.
+        assert!(plugin.indices.is_empty());
+        plugin.sync_all_project_icons();
         assert!(plugin.indices.contains_key("/project-a"));
         assert!(plugin.indices.contains_key("/project-b"));
         let icons_a = host.file_icons();

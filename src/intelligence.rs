@@ -20,6 +20,10 @@ const MAX_YAML_FILES: u32 = 500;
 const MAX_MARKER_FILES: u32 = 500;
 const MAX_INDEX_FILE_BYTES: usize = 256 << 10;
 const MAX_INDEX_SCAN_TIME: Duration = Duration::from_millis(600);
+/// Tight scan budget for edit-path providers (`edit_hard` is 500ms in OpenIDEA).
+pub const EDIT_PATH_SCAN_BUDGET: Duration = Duration::from_millis(80);
+/// If a single `find_files` call exceeds this, treat the workspace as large and stop scanning further globs.
+const SLOW_FIND_FILES_THRESHOLD: Duration = Duration::from_millis(180);
 
 /// Icon ids declared under `[[contributes.fileIcons]]` in `plugin.toml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +108,31 @@ pub fn is_yaml_filename(fname: &str) -> bool {
     fname.ends_with(".yaml") || fname.ends_with(".yml")
 }
 
+pub fn is_aux_k8s_filename(fname: &str) -> bool {
+    matches!(
+        fname,
+        "Chart.lock"
+            | "requirements.lock"
+            | ".helmignore"
+            | "NOTES.txt"
+            | "values.schema.json"
+            | "kubeconfig"
+    ) || fname.ends_with(".kubeconfig")
+}
+
+/// Returns true if `path` is a Kubernetes, Helm, Kustomize, or kubeconfig file we track in events.
+pub fn is_relevant_watched_path(path: &str) -> bool {
+    if is_excluded_yaml_path(path) {
+        return false;
+    }
+    let norm = normalize_slashes(path);
+    let fname = norm.rsplit('/').next().unwrap_or(&norm);
+    is_yaml_filename(fname)
+        || fname.ends_with(".tpl")
+        || fname == "Kustomization"
+        || is_aux_k8s_filename(fname)
+}
+
 pub fn is_helm_values_filename(fname: &str) -> bool {
     fname == "values.yaml"
         || fname == "values.yml"
@@ -173,6 +202,8 @@ pub struct ProjectIndex {
     pub kustomize_dirs: BTreeSet<String>,
     /// Non-YAML or auxiliary Helm/Kustomize files (`NOTES.txt`, `.helmignore`, `Chart.lock`, `values.schema.json`, JSON patches).
     pub extra_files: BTreeSet<String>,
+    /// Set when `find_files` was slow or timed out so edit-path providers skip full workspace scans.
+    pub slow_workspace: bool,
 }
 
 /// One diagnosed issue and its optional quick fix.
@@ -397,12 +428,16 @@ impl ProjectIndex {
         self.built_at = None;
     }
 
-    fn record_special_marker_path(&mut self, norm: &str) {
+    fn record_marker_into(
+        helm_chart_dirs: &mut BTreeSet<String>,
+        kustomize_dirs: &mut BTreeSet<String>,
+        norm: &str,
+    ) {
         let fname = norm.rsplit('/').next().unwrap_or(norm);
         if matches!(fname, "Chart.yaml" | "Chart.yml") {
             let dir = parent_dir(norm);
             if !dir.is_empty() {
-                self.helm_chart_dirs.insert(dir);
+                helm_chart_dirs.insert(dir);
             }
         } else if matches!(
             fname,
@@ -410,121 +445,218 @@ impl ProjectIndex {
         ) {
             let dir = parent_dir(norm);
             if !dir.is_empty() {
-                self.kustomize_dirs.insert(dir);
+                kustomize_dirs.insert(dir);
+            }
+        }
+    }
+
+    fn record_special_marker_path(&mut self, norm: &str) {
+        Self::record_marker_into(&mut self.helm_chart_dirs, &mut self.kustomize_dirs, norm);
+    }
+
+    fn probe_chart_aux_files_into(
+        proj: &Project,
+        chart_root: &str,
+        extra_files: &mut BTreeSet<String>,
+    ) {
+        for rel in [
+            "Chart.lock",
+            "requirements.lock",
+            ".helmignore",
+            "values.schema.json",
+            "templates/NOTES.txt",
+        ] {
+            let candidate = format!("{chart_root}/{rel}");
+            if !extra_files.contains(&candidate) && proj.exists(&candidate).unwrap_or(false) {
+                extra_files.insert(candidate);
             }
         }
     }
 
     /// Builds or refreshes the YAML index for `project`, always overlaying `current_doc` if provided.
     pub fn ensure(&mut self, project: Option<&Project>, current_doc: Option<(&str, &str)>) {
+        self.ensure_with_budget(project, current_doc, MAX_INDEX_SCAN_TIME, false);
+    }
+
+    /// Edit-path index refresh with a tight budget so completion/definition/line-marker providers
+    /// never exceed OpenIDEA's 500ms `edit_hard` deadline.
+    pub fn ensure_for_provider(
+        &mut self,
+        project: Option<&Project>,
+        current_doc: Option<(&str, &str)>,
+    ) {
+        self.ensure_with_budget(project, current_doc, EDIT_PATH_SCAN_BUDGET, true);
+    }
+
+    /// Builds or refreshes the YAML index for `project` within `budget`, always overlaying `current_doc`.
+    pub fn ensure_with_budget(
+        &mut self,
+        project: Option<&Project>,
+        current_doc: Option<(&str, &str)>,
+        budget: Duration,
+        provider_path: bool,
+    ) {
         let fresh = self.built_at.is_some_and(|t| t.elapsed() < INDEX_TTL);
-        if !fresh && let Some(proj) = project {
+        if !fresh
+            && let Some(proj) = project
+            && !(provider_path && self.slow_workspace)
+        {
             let started = Instant::now();
             let mut files = std::collections::BTreeMap::new();
-            self.helm_chart_dirs.clear();
-            self.kustomize_dirs.clear();
-            self.extra_files.clear();
+            let mut helm_chart_dirs = BTreeSet::new();
+            let mut kustomize_dirs = BTreeSet::new();
+            let mut extra_files = BTreeSet::new();
+            let mut aborted_early = false;
 
-            // 1. Always discover Helm chart roots (`Chart.yaml`), Kustomize roots (`kustomization.yaml`),
-            // and auxiliary Helm files first so chart/overlay directory context is complete even in large repos.
-            for pat in [
-                "**/Chart.yaml",
-                "**/Chart.yml",
-                "**/kustomization.yaml",
-                "**/kustomization.yml",
-                "**/Kustomization",
-            ] {
-                if let Ok(paths) = proj.find_files(pat, MAX_MARKER_FILES) {
-                    for p in paths {
-                        if is_excluded_workspace_dir(&p) {
-                            continue;
-                        }
-                        let norm = normalize_slashes(&p);
-                        self.record_special_marker_path(&norm);
-                        if let Ok(text) = proj.read_file(&p)
-                            && text.len() <= MAX_INDEX_FILE_BYTES
-                        {
-                            files.insert(norm, parse_yaml(&text));
-                        }
-                    }
-                }
-            }
-
-            for pat in [
-                "**/Chart.lock",
-                "**/requirements.lock",
-                "**/.helmignore",
-                "**/NOTES.txt",
-                "**/values.schema.json",
-                "**/*.kubeconfig",
-                "**/kubeconfig",
-            ] {
-                if let Ok(paths) = proj.find_files(pat, MAX_MARKER_FILES) {
-                    for p in paths {
-                        if !is_excluded_workspace_dir(&p) {
-                            self.extra_files.insert(normalize_slashes(&p));
-                        }
-                    }
-                }
-            }
-
-            // 2. Index YAML and `.tpl` files across the workspace (including files inside Helm `templates/`).
-            'outer: for pat in ["**/*.yaml", "**/*.yml", "**/*.tpl"] {
-                if started.elapsed() >= MAX_INDEX_SCAN_TIME {
+            // 1. Discover primary Helm chart and Kustomize roots first so directory context is
+            //    complete even when a repo has >500 YAML files, checking `budget` before every call.
+            'markers: for pat in ["**/Chart.yaml", "**/kustomization.yaml", "**/Kustomization"] {
+                if started.elapsed() >= budget {
+                    aborted_early = true;
                     break;
                 }
-                if let Ok(paths) = proj.find_files(pat, MAX_YAML_FILES) {
-                    for p in paths {
-                        if started.elapsed() >= MAX_INDEX_SCAN_TIME {
-                            break 'outer;
-                        }
-                        if is_excluded_yaml_path(&p) {
-                            continue;
-                        }
-                        let norm = normalize_slashes(&p);
-                        if files.contains_key(&norm) {
-                            continue;
-                        }
-                        let dir = parent_dir(&norm);
-                        let in_helm_chart = self
-                            .helm_chart_dirs
-                            .iter()
-                            .any(|c| dir == *c || dir.starts_with(&format!("{c}/")));
-                        let in_kustomize_dir = self
-                            .kustomize_dirs
-                            .iter()
-                            .any(|k| dir == *k || dir.starts_with(&format!("{k}/")));
-                        if norm.ends_with(".tpl") {
-                            self.extra_files.insert(norm.clone());
-                        }
-                        if let Ok(text) = proj.read_file(&p) {
-                            if !in_helm_chart
-                                && !in_kustomize_dir
-                                && !is_likely_kube_or_helm_file(&norm, &text)
-                            {
+                let q_started = Instant::now();
+                match proj.find_files(pat, MAX_MARKER_FILES) {
+                    Ok(paths) => {
+                        let slow = q_started.elapsed() >= SLOW_FIND_FILES_THRESHOLD;
+                        for p in paths {
+                            if started.elapsed() >= budget {
+                                aborted_early = true;
+                                break 'markers;
+                            }
+                            if is_excluded_workspace_dir(&p) {
                                 continue;
                             }
-                            if text.len() > MAX_INDEX_FILE_BYTES {
-                                continue;
-                            }
-                            let parsed = parse_yaml(&text);
-                            if in_helm_chart
-                                || in_kustomize_dir
-                                || !parsed.docs.is_empty()
-                                || !parsed.helm_values.is_empty()
-                                || !parsed.helm_value_refs.is_empty()
-                                || !parsed.helm_template_defs.is_empty()
-                                || !parsed.helm_template_refs.is_empty()
-                                || parsed.has_helm_directives
-                                || parsed.has_json6902_ops
+                            let norm = normalize_slashes(&p);
+                            Self::record_marker_into(
+                                &mut helm_chart_dirs,
+                                &mut kustomize_dirs,
+                                &norm,
+                            );
+                            if let Ok(text) = proj.read_file(&p)
+                                && text.len() <= MAX_INDEX_FILE_BYTES
                             {
-                                files.insert(norm, parsed);
+                                files.insert(norm, parse_yaml(&text));
                             }
+                        }
+                        if slow {
+                            self.slow_workspace = true;
+                            aborted_early = true;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        self.slow_workspace = true;
+                        aborted_early = true;
+                        break;
+                    }
+                }
+            }
+
+            // 2. Index YAML and `.tpl` files across the workspace (also picking up `Chart.yml`
+            //    and `kustomization.yml` without extra full-project `find_files` passes).
+            if !aborted_early {
+                'outer: for pat in ["**/*.yaml", "**/*.yml", "**/*.tpl"] {
+                    if started.elapsed() >= budget {
+                        aborted_early = true;
+                        break;
+                    }
+                    let q_started = Instant::now();
+                    match proj.find_files(pat, MAX_YAML_FILES) {
+                        Ok(paths) => {
+                            let slow = q_started.elapsed() >= SLOW_FIND_FILES_THRESHOLD;
+                            for p in &paths {
+                                if !is_excluded_workspace_dir(p) {
+                                    let norm = normalize_slashes(p);
+                                    Self::record_marker_into(
+                                        &mut helm_chart_dirs,
+                                        &mut kustomize_dirs,
+                                        &norm,
+                                    );
+                                }
+                            }
+                            for p in paths {
+                                if started.elapsed() >= budget {
+                                    aborted_early = true;
+                                    break 'outer;
+                                }
+                                if is_excluded_yaml_path(&p) {
+                                    continue;
+                                }
+                                let norm = normalize_slashes(&p);
+                                if files.contains_key(&norm) {
+                                    continue;
+                                }
+                                let dir = parent_dir(&norm);
+                                let in_helm_chart = helm_chart_dirs
+                                    .iter()
+                                    .any(|c| dir == *c || dir.starts_with(&format!("{c}/")));
+                                let in_kustomize_dir = kustomize_dirs
+                                    .iter()
+                                    .any(|k| dir == *k || dir.starts_with(&format!("{k}/")));
+                                if norm.ends_with(".tpl") {
+                                    extra_files.insert(norm.clone());
+                                }
+                                if let Ok(text) = proj.read_file(&p) {
+                                    if !in_helm_chart
+                                        && !in_kustomize_dir
+                                        && !is_likely_kube_or_helm_file(&norm, &text)
+                                    {
+                                        continue;
+                                    }
+                                    if text.len() > MAX_INDEX_FILE_BYTES {
+                                        continue;
+                                    }
+                                    let parsed = parse_yaml(&text);
+                                    if in_helm_chart
+                                        || in_kustomize_dir
+                                        || !parsed.docs.is_empty()
+                                        || !parsed.helm_values.is_empty()
+                                        || !parsed.helm_value_refs.is_empty()
+                                        || !parsed.helm_template_defs.is_empty()
+                                        || !parsed.helm_template_refs.is_empty()
+                                        || parsed.has_helm_directives
+                                        || parsed.has_json6902_ops
+                                    {
+                                        files.insert(norm, parsed);
+                                    }
+                                }
+                            }
+                            if slow {
+                                self.slow_workspace = true;
+                                aborted_early = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            self.slow_workspace = true;
+                            aborted_early = true;
+                            break;
                         }
                     }
                 }
             }
-            self.files = files;
+
+            // 3. Probe auxiliary Helm chart files (`Chart.lock`, `.helmignore`, `NOTES.txt`, etc.)
+            //    in O(1) per discovered chart directory instead of scanning the full workspace.
+            for chart_root in &helm_chart_dirs {
+                if started.elapsed() >= budget {
+                    break;
+                }
+                Self::probe_chart_aux_files_into(proj, chart_root, &mut extra_files);
+            }
+
+            if !aborted_early
+                || !files.is_empty()
+                || !helm_chart_dirs.is_empty()
+                || !kustomize_dirs.is_empty()
+                || self.files.is_empty()
+            {
+                self.files = files;
+                self.helm_chart_dirs = helm_chart_dirs;
+                self.kustomize_dirs = kustomize_dirs;
+                self.extra_files = extra_files;
+            }
             self.built_at = Some(Instant::now());
         }
         if let Some((path, text)) = current_doc
@@ -534,7 +666,7 @@ impl ProjectIndex {
             let norm = normalize_slashes(path);
             self.record_special_marker_path(&norm);
             self.files.insert(norm.clone(), parse_yaml(text));
-            // Also opportunistically index adjacent Helm chart files (`../values.yaml`, `_helpers.tpl`) by direct path
+            // Also opportunistically index adjacent Helm/Kustomize files by O(1) direct path
             if let Some(proj) = project {
                 let dir = parent_dir(&norm);
                 let chart_root = if dir.ends_with("/templates") {
@@ -554,20 +686,148 @@ impl ProjectIndex {
                         self.files.insert(chart_marker, parse_yaml(&ctext));
                     }
                 }
+                if self.helm_chart_dirs.contains(&chart_root) {
+                    Self::probe_chart_aux_files_into(proj, &chart_root, &mut self.extra_files);
+                }
                 for candidate in [
                     format!("{chart_root}/values.yaml"),
                     format!("{chart_root}/values.yml"),
                     format!("{dir}/_helpers.tpl"),
+                    format!("{dir}/kustomization.yaml"),
+                    format!("{dir}/kustomization.yml"),
+                    format!("{dir}/Kustomization"),
                 ] {
                     if !self.files.contains_key(&candidate)
                         && let Ok(ctext) = proj.read_file(&candidate)
                         && ctext.len() <= MAX_INDEX_FILE_BYTES
                     {
+                        self.record_special_marker_path(&candidate);
                         self.files.insert(candidate, parse_yaml(&ctext));
                     }
                 }
             }
         }
+    }
+
+    /// Incrementally updates this project's index from a `files-changed` batch without calling `find_files`.
+    pub fn apply_file_changes(
+        &mut self,
+        project: &Project,
+        created: &[String],
+        modified: &[String],
+        removed: &[String],
+    ) -> bool {
+        let root = project
+            .root()
+            .map(|r| normalize_slashes(&r).trim_end_matches('/').to_owned())
+            .unwrap_or_default();
+        let resolve = |raw: &str| -> String {
+            let norm = normalize_slashes(raw);
+            if norm.starts_with('/') || root.is_empty() || norm.contains(":/") {
+                norm
+            } else {
+                format!("{root}/{}", norm.trim_start_matches("./"))
+            }
+        };
+
+        let mut changed = false;
+
+        for raw in removed {
+            let norm = resolve(raw);
+            if self.files.remove(&norm).is_some() {
+                changed = true;
+            }
+            if self.extra_files.remove(&norm) {
+                changed = true;
+            }
+            let fname = norm.rsplit('/').next().unwrap_or(&norm);
+            let dir = parent_dir(&norm);
+            let is_removed_chart = matches!(fname, "Chart.yaml" | "Chart.yml")
+                && !self.files.contains_key(&format!("{dir}/Chart.yaml"))
+                && !self.files.contains_key(&format!("{dir}/Chart.yml"));
+            let is_removed_kustomize = matches!(
+                fname,
+                "kustomization.yaml" | "kustomization.yml" | "Kustomization"
+            ) && !self
+                .files
+                .contains_key(&format!("{dir}/kustomization.yaml"))
+                && !self.files.contains_key(&format!("{dir}/kustomization.yml"))
+                && !self.files.contains_key(&format!("{dir}/Kustomization"));
+            if (is_removed_chart && self.helm_chart_dirs.remove(&dir))
+                || (is_removed_kustomize && self.kustomize_dirs.remove(&dir))
+            {
+                changed = true;
+            }
+        }
+
+        for raw in created.iter().chain(modified.iter()) {
+            let norm = resolve(raw);
+            if is_excluded_yaml_path(&norm) {
+                continue;
+            }
+            let fname = norm.rsplit('/').next().unwrap_or(&norm);
+            if is_aux_k8s_filename(fname) {
+                if self.extra_files.insert(norm) {
+                    changed = true;
+                }
+                continue;
+            }
+            if fname.ends_with(".tpl") {
+                if self.extra_files.insert(norm.clone()) {
+                    changed = true;
+                }
+                if let Ok(text) = project.read_file(&norm)
+                    && text.len() <= MAX_INDEX_FILE_BYTES
+                {
+                    self.files.insert(norm, parse_yaml(&text));
+                    changed = true;
+                }
+                continue;
+            }
+            if is_yaml_filename(fname) || fname == "Kustomization" {
+                self.record_special_marker_path(&norm);
+                let dir = parent_dir(&norm);
+                if matches!(fname, "Chart.yaml" | "Chart.yml") {
+                    Self::probe_chart_aux_files_into(project, &dir, &mut self.extra_files);
+                }
+                let in_helm_chart = self
+                    .helm_chart_dirs
+                    .iter()
+                    .any(|c| dir == *c || dir.starts_with(&format!("{c}/")));
+                let in_kustomize_dir = self
+                    .kustomize_dirs
+                    .iter()
+                    .any(|k| dir == *k || dir.starts_with(&format!("{k}/")));
+                if let Ok(text) = project.read_file(&norm) {
+                    if text.len() <= MAX_INDEX_FILE_BYTES
+                        && (in_helm_chart
+                            || in_kustomize_dir
+                            || is_likely_kube_or_helm_file(&norm, &text))
+                    {
+                        let parsed = parse_yaml(&text);
+                        if in_helm_chart
+                            || in_kustomize_dir
+                            || !parsed.docs.is_empty()
+                            || !parsed.helm_values.is_empty()
+                            || !parsed.helm_value_refs.is_empty()
+                            || !parsed.helm_template_defs.is_empty()
+                            || !parsed.helm_template_refs.is_empty()
+                            || parsed.has_helm_directives
+                            || parsed.has_json6902_ops
+                        {
+                            self.files.insert(norm, parsed);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    if self.files.remove(&norm).is_some() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        changed
     }
 
     pub fn update_file(&mut self, path: &str, text: &str) {
