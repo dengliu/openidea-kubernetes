@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "description": "Optional project-relative YAML/Helm file path. When omitted, inspects all indexed Kubernetes manifests in the workspace."
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["inspect", "dry-run", "diff"],
+      "description": "Action to perform (default: inspect). `dry-run` and `diff` require `path` and run against the cluster."
+    },
+    "context": {
+      "type": "string",
+      "description": "Optional kubeconfig context for `dry-run` or `diff`."
+    },
+    "namespace": {
+      "type": "string",
+      "description": "Optional namespace for `dry-run` or `diff`."
+    },
+    "openDiff": {
+      "type": "boolean",
+      "description": "When true with mode=`diff`, also opens the diff in OpenIDEA's native Diff Viewer."
+    }
+  },
+  "additionalProperties": false
+}

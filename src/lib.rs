@@ -18,6 +18,7 @@
 pub mod intelligence;
 pub mod kubectl;
 pub mod manifest;
+pub mod mcp;
 
 use intelligence::{
     ProjectIndex, completions_at, definitions_at, inspect_document, is_relevant_watched_path,
@@ -43,8 +44,8 @@ use openidea_plugin::providers::{
 };
 use openidea_plugin::views::{Body, Button, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    Context, Diagnostic, Error, Event, Invocation, Location, NotificationLevel, Plugin, Position,
-    Project, Range, Severity, StatusItem, register_plugin,
+    ContentDiff, ContentTabReply, Context, Diagnostic, Error, Event, Invocation, Location,
+    NotificationLevel, Plugin, Position, Project, Range, Severity, StatusItem, register_plugin,
 };
 use serde_json::{Value, json};
 
@@ -127,6 +128,8 @@ pub struct KubernetesPlugin {
     pub watches: WatchManager,
     pub node_metrics_cache:
         std::collections::HashMap<(String, String), kubectl::ContextNodeMetricsCache>,
+    pub pending_navigation: Option<Value>,
+    pub next_nav_id: u64,
 }
 
 impl KubernetesPlugin {
@@ -187,7 +190,7 @@ impl KubernetesPlugin {
         String::new()
     }
 
-    fn index_mut(
+    pub(crate) fn index_mut(
         &mut self,
         project: Option<&Project>,
         fallback_doc_path: Option<&str>,
@@ -196,7 +199,7 @@ impl KubernetesPlugin {
         self.indices.entry(key).or_default()
     }
 
-    fn index_for(
+    pub(crate) fn index_for(
         &self,
         project: Option<&Project>,
         fallback_doc_path: Option<&str>,
@@ -231,7 +234,7 @@ impl KubernetesPlugin {
             name,
         })
     }
-    fn update_status_bar(&self, cfg: &KubeConfigState) {
+    pub(crate) fn update_status_bar(&self, cfg: &KubeConfigState) {
         let ctx_name = if let Some(ref snap) = self.snapshot
             && !snap.current_context.is_empty()
         {
@@ -268,7 +271,7 @@ impl KubernetesPlugin {
         );
     }
 
-    fn ensure_catalog_loaded(&mut self, project: &Project, cfg: &mut KubeConfigState) {
+    pub(crate) fn ensure_catalog_loaded(&mut self, project: &Project, cfg: &mut KubeConfigState) {
         let needs_catalog = self
             .snapshot
             .as_ref()
@@ -440,7 +443,7 @@ impl KubernetesPlugin {
         self.update_status_bar(&cfg);
     }
 
-    fn post_snapshot(&mut self, needs_bg_sync: bool) {
+    pub(crate) fn post_snapshot(&mut self, needs_bg_sync: bool) {
         self.post_snapshot_meta(needs_bg_sync, None);
     }
 
@@ -1137,6 +1140,9 @@ impl KubernetesPlugin {
                         self.post_snapshot(false);
                     }
                 }
+                if let Some(nav) = self.pending_navigation.take() {
+                    let _ = host::post_view_message(VIEW_ID, &nav.to_string());
+                }
             }
             "refresh" => {
                 let project = resolve_project(ctx)?;
@@ -1229,7 +1235,29 @@ impl KubernetesPlugin {
                     let _ = storage::set("context", c);
                     let mut cfg = KubeConfigState::load();
                     cfg.context = c.to_owned();
-                    cfg.set_namespaces([default_ns.as_str()]);
+                    let req_all_ns = v.get("allNamespaces").and_then(Value::as_bool);
+                    let req_namespaces: Option<Vec<String>> = v
+                        .get("namespaces")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        });
+                    if req_all_ns == Some(true) {
+                        cfg.all_namespaces = true;
+                        cfg.namespace = default_ns.clone();
+                        cfg.selected_namespaces = vec![default_ns.clone()];
+                    } else if let Some(ref list) = req_namespaces
+                        && !list.is_empty()
+                    {
+                        cfg.set_namespaces(list.iter().map(String::as_str));
+                    } else {
+                        cfg.set_namespaces([default_ns.as_str()]);
+                    }
                     cfg.persist_scope();
                     self.node_metrics_cache
                         .remove(&Self::node_metrics_cache_key(&cfg));
@@ -1240,16 +1268,22 @@ impl KubernetesPlugin {
                             .and_then(Value::as_u64)
                             .map(|n| (n as u32).clamp(10, 500))
                             .unwrap_or(kubectl::DEFAULT_PAGE_LIMIT);
+                        let active_ns = cfg.active_namespaces();
+                        let initial_ns_list: Vec<String> = active_ns
+                            .iter()
+                            .cloned()
+                            .chain([default_ns.clone(), "default".into(), "kube-system".into()])
+                            .collect();
                         let mut snap = ClusterSnapshot {
                             connected: false,
                             error: None,
                             current_context: c.to_owned(),
                             contexts: prev_contexts,
                             cluster_catalog: prev_catalog,
-                            current_namespace: default_ns.clone(),
-                            all_namespaces: false,
-                            selected_namespaces: vec![default_ns.clone()],
-                            namespaces: vec![default_ns, "default".into(), "kube-system".into()],
+                            current_namespace: cfg.namespace.clone(),
+                            all_namespaces: cfg.all_namespaces,
+                            selected_namespaces: active_ns,
+                            namespaces: kubectl::normalize_namespace_list(initial_ns_list),
                             resources: Vec::new(),
                             events: Vec::new(),
                             helm_releases: Vec::new(),
@@ -2363,147 +2397,169 @@ impl KubernetesPlugin {
                 let key = v.get("key").and_then(Value::as_str).unwrap_or("");
                 let action = v.get("action").and_then(Value::as_str).unwrap_or("");
                 let content = v.get("content").and_then(Value::as_str).unwrap_or("");
-                let reply = match (resolve_project(ctx), self.resolve_content_tab_target(key)) {
-                    (Ok(project), Some(target)) => {
-                        let mut cfg = KubeConfigState::load();
-                        if !target.context.is_empty() {
-                            cfg.context = target.context.clone();
-                        }
-                        if !target.namespace.is_empty() {
-                            cfg.namespace = target.namespace.clone();
-                        }
-                        match action {
-                            "reload" => match inspect_cluster_resource(
-                                &project,
-                                &cfg,
-                                &target.kind,
-                                &target.namespace,
-                                &target.name,
-                                true,
-                            ) {
-                                Ok(yaml) => json!({
-                                    "op": "content-tab-reply",
-                                    "requestId": request_id,
-                                    "content": yaml,
-                                    "saved": true,
-                                    "status": format!("Reloaded {}/{} from cluster", target.kind, target.name),
-                                }),
-                                Err(e) => json!({
-                                    "op": "content-tab-reply",
-                                    "requestId": request_id,
-                                    "error": e.to_string(),
-                                }),
-                            },
-                            "diff" => match inspect_cluster_resource(
-                                &project,
-                                &cfg,
-                                &target.kind,
-                                &target.namespace,
-                                &target.name,
-                                true,
-                            ) {
-                                Ok(live_yaml) => {
-                                    let identical = live_yaml.trim() == content.trim();
-                                    let ctx_label = if cfg.context.is_empty() {
-                                        "current"
-                                    } else {
-                                        cfg.context.as_str()
-                                    };
-                                    json!({
-                                        "op": "content-tab-reply",
-                                        "requestId": request_id,
-                                        "diff": {
-                                            "left": live_yaml,
-                                            "right": content,
-                                            "leftLabel": format!("Cluster ({ctx_label})"),
-                                            "rightLabel": "Edited",
-                                            "title": format!("Diff: {}/{}", target.kind, target.name),
-                                        },
-                                        "status": if identical {
-                                            "No differences against live cluster resource".to_string()
-                                        } else {
-                                            format!("Opened diff for {}/{}", target.kind, target.name)
-                                        },
-                                    })
-                                }
-                                Err(e) => json!({
-                                    "op": "content-tab-reply",
-                                    "requestId": request_id,
-                                    "error": e.to_string(),
-                                }),
-                            },
-                            "save" | "apply" => {
-                                match apply_or_diff_manifest(&project, &cfg, content, "apply") {
-                                    Ok(out) => {
-                                        if let Some(ref mut snap) = self.snapshot {
-                                            fetch_category_into_snapshot(
-                                                &project,
-                                                &cfg,
-                                                snap,
-                                                &target.kind,
-                                            );
-                                            self.post_snapshot(false);
-                                        }
-                                        let refreshed = inspect_cluster_resource(
-                                            &project,
-                                            &cfg,
-                                            &target.kind,
-                                            &target.namespace,
-                                            &target.name,
-                                            true,
-                                        )
-                                        .ok();
-                                        let preview =
-                                            out.lines().next().unwrap_or("Applied").to_string();
-                                        host::notify(
-                                            NotificationLevel::Info,
-                                            "Kubernetes Apply",
-                                            &preview,
-                                        );
-                                        let mut rep = json!({
-                                            "op": "content-tab-reply",
-                                            "requestId": request_id,
-                                            "saved": true,
-                                            "status": format!("Applied {}/{}: {preview}", target.kind, target.name),
-                                        });
-                                        if let Some(updated_yaml) = refreshed {
-                                            rep["content"] = Value::String(updated_yaml);
-                                        }
-                                        rep
-                                    }
-                                    Err(e) => json!({
-                                        "op": "content-tab-reply",
-                                        "requestId": request_id,
-                                        "saved": false,
-                                        "error": e.to_string(),
-                                    }),
-                                }
-                            }
-                            other => json!({
-                                "op": "content-tab-reply",
-                                "requestId": request_id,
-                                "error": format!("Unknown content tab action: {other}"),
-                            }),
-                        }
-                    }
-                    (Err(e), _) => json!({
-                        "op": "content-tab-reply",
-                        "requestId": request_id,
-                        "saved": false,
-                        "error": e.to_string(),
-                    }),
-                    (_, None) => json!({
-                        "op": "content-tab-reply",
-                        "requestId": request_id,
-                        "saved": false,
-                        "error": format!("Unknown Kubernetes resource tab key: {key}"),
-                    }),
-                };
-                let _ = host::post_view_message(VIEW_ID, &reply.to_string());
+                let reply = self.run_content_tab_action(ctx, key, action, content);
+                let mut msg = json!({
+                    "op": "content-tab-reply",
+                    "requestId": request_id,
+                });
+                if let Some(c) = reply.content {
+                    msg["content"] = Value::String(c);
+                }
+                if let Some(saved) = reply.saved {
+                    msg["saved"] = Value::Bool(saved);
+                }
+                if let Some(ro) = reply.read_only {
+                    msg["readOnly"] = Value::Bool(ro);
+                }
+                if let Some(status) = reply.status {
+                    msg["status"] = Value::String(status);
+                }
+                if let Some(err) = reply.error {
+                    msg["error"] = Value::String(err);
+                }
+                if let Some(diff) = reply.diff {
+                    msg["diff"] = json!({
+                        "left": diff.left,
+                        "right": diff.right,
+                        "leftLabel": diff.left_label,
+                        "rightLabel": diff.right_label,
+                        "title": diff.title,
+                    });
+                }
+                let _ = host::post_view_message(VIEW_ID, &msg.to_string());
             }
             _ => {}
         }
         Ok(())
+    }
+
+    pub(crate) fn run_content_tab_action(
+        &mut self,
+        ctx: &Invocation,
+        key: &str,
+        action: &str,
+        content: &str,
+    ) -> ContentTabReply {
+        match (resolve_project(ctx), self.resolve_content_tab_target(key)) {
+            (Ok(project), Some(target)) => {
+                let mut cfg = KubeConfigState::load();
+                if !target.context.is_empty() {
+                    cfg.context = target.context.clone();
+                }
+                if !target.namespace.is_empty() {
+                    cfg.namespace = target.namespace.clone();
+                }
+                match action {
+                    "reload" => match inspect_cluster_resource(
+                        &project,
+                        &cfg,
+                        &target.kind,
+                        &target.namespace,
+                        &target.name,
+                        true,
+                    ) {
+                        Ok(yaml) => ContentTabReply {
+                            content: Some(yaml),
+                            saved: Some(true),
+                            status: Some(format!(
+                                "Reloaded {}/{} from cluster",
+                                target.kind, target.name
+                            )),
+                            ..ContentTabReply::default()
+                        },
+                        Err(e) => ContentTabReply {
+                            error: Some(e.to_string()),
+                            ..ContentTabReply::default()
+                        },
+                    },
+                    "diff" => match inspect_cluster_resource(
+                        &project,
+                        &cfg,
+                        &target.kind,
+                        &target.namespace,
+                        &target.name,
+                        true,
+                    ) {
+                        Ok(live_yaml) => {
+                            let identical = live_yaml.trim() == content.trim();
+                            let ctx_label = if cfg.context.is_empty() {
+                                "current"
+                            } else {
+                                cfg.context.as_str()
+                            };
+                            ContentTabReply {
+                                diff: Some(ContentDiff {
+                                    left: live_yaml,
+                                    right: content.to_owned(),
+                                    left_label: Some(format!("Cluster ({ctx_label})")),
+                                    right_label: Some("Edited".into()),
+                                    title: Some(format!("Diff: {}/{}", target.kind, target.name)),
+                                }),
+                                status: Some(if identical {
+                                    "No differences against live cluster resource".to_string()
+                                } else {
+                                    format!("Opened diff for {}/{}", target.kind, target.name)
+                                }),
+                                ..ContentTabReply::default()
+                            }
+                        }
+                        Err(e) => ContentTabReply {
+                            error: Some(e.to_string()),
+                            ..ContentTabReply::default()
+                        },
+                    },
+                    "save" | "apply" => {
+                        match apply_or_diff_manifest(&project, &cfg, content, "apply") {
+                            Ok(out) => {
+                                if let Some(ref mut snap) = self.snapshot {
+                                    fetch_category_into_snapshot(&project, &cfg, snap, &target.kind);
+                                    self.post_snapshot(false);
+                                }
+                                let refreshed = inspect_cluster_resource(
+                                    &project,
+                                    &cfg,
+                                    &target.kind,
+                                    &target.namespace,
+                                    &target.name,
+                                    true,
+                                )
+                                .ok();
+                                let preview = out.lines().next().unwrap_or("Applied").to_string();
+                                host::notify(NotificationLevel::Info, "Kubernetes Apply", &preview);
+                                ContentTabReply {
+                                    content: refreshed,
+                                    saved: Some(true),
+                                    status: Some(format!(
+                                        "Applied {}/{}: {preview}",
+                                        target.kind, target.name
+                                    )),
+                                    ..ContentTabReply::default()
+                                }
+                            }
+                            Err(e) => ContentTabReply {
+                                saved: Some(false),
+                                error: Some(e.to_string()),
+                                ..ContentTabReply::default()
+                            },
+                        }
+                    }
+                    other => ContentTabReply {
+                        error: Some(format!("Unknown content tab action: {other}")),
+                        ..ContentTabReply::default()
+                    },
+                }
+            }
+            (Err(e), _) => ContentTabReply {
+                saved: Some(false),
+                error: Some(e.to_string()),
+                ..ContentTabReply::default()
+            },
+            (_, None) => ContentTabReply {
+                saved: Some(false),
+                error: Some(format!("Unknown Kubernetes resource tab key: {key}")),
+                ..ContentTabReply::default()
+            },
+        }
     }
 
     fn run_manifest_command(
@@ -2848,6 +2904,12 @@ impl Plugin for KubernetesPlugin {
     }
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        for event in events {
+            if let Some(act) = event.content_tab_action() {
+                let reply = self.run_content_tab_action(ctx, &act.key, &act.action, &act.content);
+                let _ = host::reply_content_tab(&act.request_id, &reply);
+            }
+        }
         let has_work = events.iter().any(|event| match event {
             Event::FileOpened(path) | Event::FileSaved(path) => is_relevant_watched_path(path),
             Event::Other { kind, .. } => kind == "files-changed",
@@ -3376,7 +3438,7 @@ impl Views for KubernetesPlugin {
     }
 }
 
-register_plugin!(KubernetesPlugin, providers, views);
+register_plugin!(KubernetesPlugin, providers, views, mcp);
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "properties": {
+    "kind": {
+      "type": "string",
+      "description": "Resource kind (e.g. Pod, Deployment, Service, ConfigMap, Node, CR:<crd-name>)."
+    },
+    "name": {
+      "type": "string",
+      "description": "Resource name."
+    },
+    "namespace": {
+      "type": "string",
+      "description": "Namespace for namespaced resources; defaults to the currently selected namespace."
+    },
+    "context": {
+      "type": "string",
+      "description": "Optional kubeconfig context name; defaults to the currently selected context."
+    }
+  },
+  "required": ["kind", "name"],
+  "additionalProperties": false
+}

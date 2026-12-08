@@ -1862,6 +1862,8 @@ export function App() {
   const [, setAgeTick] = useState<number>(0);
 
   const loadedLazyRef = useRef<Record<string, boolean>>({});
+  const lastMcpNavIdRef = useRef<number>(0);
+  const applyMcpNavigateRef = useRef<(m: Record<string, any>) => void>(() => {});
   const pollInFlightSinceRef = useRef<number>(0);
   const lastPollDurationMsRef = useRef<number>(0);
   const pollTickSeqRef = useRef<number>(0);
@@ -2085,6 +2087,10 @@ export function App() {
         const m = JSON.parse(raw);
         if (m.op === "column-layouts") {
           setLayouts(prev => ({ ...m.layouts, ...prev }));
+          return;
+        }
+        if (m.op === "mcp-navigate") {
+          applyMcpNavigateRef.current(m);
           return;
         }
         if (m.op === "pty-data" || m.op === "pty-exit" || m.op === "pty-error") {
@@ -4023,6 +4029,136 @@ export function App() {
     };
     openResourceDrawer(target, "overview");
   }
+
+  function applyMcpNavigate(m: Record<string, any>) {
+    if (typeof m.navId === "number") {
+      if (m.navId <= lastMcpNavIdRef.current) return;
+      lastMcpNavIdRef.current = m.navId;
+    }
+
+    const resSpec = m.resource && typeof m.resource === "object" ? m.resource : null;
+    const rawCat =
+      (typeof m.category === "string" && m.category.trim()) ||
+      (resSpec && typeof resSpec.kind === "string" && resSpec.kind.trim()) ||
+      "";
+    const targetKind = rawCat || activeKind;
+
+    if (typeof m.search === "string") {
+      setSearchQuery(m.search);
+    }
+
+    if (rawCat) {
+      const parentGroup = SIDEBAR_TREE.find((g) => g.items?.some((i) => i.kind === rawCat));
+      if (parentGroup) {
+        setExpandedGroups((prev) => ({ ...prev, [parentGroup.id]: true }));
+      } else if (rawCat.startsWith("CR:")) {
+        setExpandedGroups((prev) => ({ ...prev, crd: true }));
+      }
+    }
+
+    const targetContext = typeof m.context === "string" && m.context.trim() ? m.context.trim() : "";
+    const reqAllNs = typeof m.allNamespaces === "boolean" ? m.allNamespaces : undefined;
+    const reqNamespaces = Array.isArray(m.namespaces)
+      ? m.namespaces.map((n: unknown) => String(n).trim()).filter(Boolean)
+      : undefined;
+
+    if (targetContext && targetContext !== snapshot.current_context) {
+      const entry = catalogList.find((c) => c.name === targetContext);
+      const fallbackNs = (entry && entry.namespace) || "default";
+      const nextAllNs = reqAllNs === true;
+      const nextSelected =
+        !nextAllNs && reqNamespaces && reqNamespaces.length > 0 ? reqNamespaces : [fallbackNs];
+      const nextKind = rawCat || (activeKind === "ClusterCatalog" ? "Pod" : activeKind);
+      loadedLazyRef.current = {};
+      autoLoadTokenInFlightRef.current = "";
+      setLoadingMore(false);
+      setPageLoading(true);
+      setClusterMenuOpen(false);
+      setSelectedRowKey(null);
+      setCheckedRows({});
+      setBulkDeleteConfirmOpen(false);
+      if (!resSpec) {
+        setDrawerOpen(false);
+        setDrawerJson(null);
+      }
+      activeKindRef.current = nextKind;
+      setActiveKind(nextKind);
+      setSnapshot((prev) => ({
+        ...prev,
+        current_context: targetContext,
+        current_namespace: nextSelected[0] || fallbackNs,
+        all_namespaces: nextAllNs,
+        selected_namespaces: nextAllNs ? [] : nextSelected,
+        namespaces: Array.from(new Set([...nextSelected, fallbackNs, "default", "kube-system"])),
+      }));
+      setBanner({ text: `Connecting to ${targetContext}…`, isError: false });
+      inFlightNsSwitchRef.current = null;
+      pendingNsScopeRef.current = null;
+      sendToBackend({
+        op: "set-context",
+        context: targetContext,
+        category: nextKind,
+        limit: pageSize,
+        allNamespaces: reqAllNs,
+        namespaces: reqNamespaces,
+      });
+    } else if (reqAllNs === true || (reqNamespaces && reqNamespaces.length > 0)) {
+      if (rawCat && rawCat !== activeKind) {
+        activeKindRef.current = rawCat;
+        setActiveKind(rawCat);
+      }
+      const nextScope =
+        reqAllNs === true
+          ? { allNamespaces: true, selectedNamespaces: [] }
+          : { allNamespaces: false, selectedNamespaces: reqNamespaces || [snapshot.current_namespace || "default"] };
+      applyNamespaceScopeOptimistically(nextScope, true);
+    } else if (rawCat) {
+      handleSelectKind(rawCat);
+    }
+
+    if (resSpec && typeof resSpec.kind === "string" && resSpec.kind.trim() && typeof resSpec.name === "string" && resSpec.name.trim()) {
+      const rKind = resSpec.kind.trim();
+      const rName = resSpec.name.trim();
+      const rNs = typeof resSpec.namespace === "string" && resSpec.namespace.trim()
+        ? resSpec.namespace.trim()
+        : CLUSTER_SCOPED_KINDS.has(rKind)
+          ? ""
+          : (reqNamespaces?.[0] || snapshot.current_namespace || "default");
+      const rMode =
+        resSpec.drawerMode === "describe" || resSpec.drawerMode === "yaml"
+          ? resSpec.drawerMode
+          : "overview";
+      const existing = (snapshot.resources || []).find(
+        (r) => r.kind === rKind && r.name === rName && (CLUSTER_SCOPED_KINDS.has(rKind) || !rNs || r.namespace === rNs),
+      );
+      const target: ClusterResource = existing || {
+        kind: rKind,
+        name: rName,
+        namespace: rNs,
+        status: "Active",
+        ready: "",
+        age: "",
+        detail: "",
+        containers: [],
+        ports: [],
+        data_keys: [],
+        container_states: [],
+        cpu: "",
+        memory: "",
+        restarts: 0,
+        controlled_by_kind: "",
+        controlled_by_name: "",
+        pod_ip: "",
+        host_ip: "",
+        node_name: "",
+        qos: "",
+        labels: [],
+      };
+      openResourceDrawer(target, rMode);
+    }
+    void targetKind;
+  }
+  applyMcpNavigateRef.current = applyMcpNavigate;
 
   function renderContainerSquares(res: ClusterResource) {
     const rawStates: ContainerStateBadge[] =

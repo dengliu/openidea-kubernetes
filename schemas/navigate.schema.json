@@ -1,0 +1,47 @@
+{
+  "type": "object",
+  "properties": {
+    "context": {
+      "type": "string",
+      "description": "Optional kubeconfig context to switch the Kubernetes Explorer to."
+    },
+    "namespace": {
+      "type": "string",
+      "description": "Optional single namespace to select."
+    },
+    "namespaces": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional list of namespaces to select simultaneously."
+    },
+    "allNamespaces": {
+      "type": "boolean",
+      "description": "When true, switches namespace scope to All Namespaces."
+    },
+    "category": {
+      "type": "string",
+      "description": "Optional sidebar category / resource kind to show (e.g. ClusterOverview, WorkloadsOverview, Pod, Deployment, Service, Ingress, Node, Event, HelmRelease, CustomResourceDefinition, CR:<crd-name>, Workspace, ClusterCatalog)."
+    },
+    "search": {
+      "type": "string",
+      "description": "Optional filter text to populate in the Kubernetes Explorer search box."
+    },
+    "resource": {
+      "type": "object",
+      "description": "Optional resource to select and open in the slide-over Details Drawer.",
+      "properties": {
+        "kind": { "type": "string" },
+        "name": { "type": "string" },
+        "namespace": { "type": "string" },
+        "drawerMode": {
+          "type": "string",
+          "enum": ["overview", "describe", "yaml"],
+          "description": "Initial Details Drawer tab (default: overview)."
+        }
+      },
+      "required": ["kind", "name"],
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

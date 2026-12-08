@@ -317,3 +317,66 @@ path = "templates/kustomization.yaml"
 [contributes.settings]
 title = "Kubernetes"
 schema = "settings.schema.json"
+
+[[contributes.mcpTools]]
+name = "get_state"
+description = "Get the Kubernetes plugin's active cluster context, selected namespaces, cluster catalog (kubeconfig + Freelens), and workspace Kubernetes/Helm/Kustomize manifest summary."
+inputSchema = "schemas/get_state.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "list_resources"
+description = "List Kubernetes cluster resources by kind (Pod, Deployment, StatefulSet, Service, Ingress, Node, Event, HelmRelease, CRD, CR:<crd>, etc.) with optional context, namespace, search filter, and limit."
+inputSchema = "schemas/list_resources.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "inspect_resource"
+description = "Inspect a Kubernetes resource in yaml, json, describe, or Pod container logs format."
+inputSchema = "schemas/inspect_resource.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "inspect_manifests"
+description = "Run static Kubernetes/Helm/Kustomize manifest inspections across the workspace or a single file, or run server-side dry-run/diff against the live cluster (optionally opening OpenIDEA's native Diff Viewer)."
+inputSchema = "schemas/inspect_manifests.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "navigate"
+description = "Reveal the Kubernetes Explorer tool window and navigate it to a context, namespace selection, sidebar category/kind, search filter, and/or open a resource's slide-over Details Drawer."
+inputSchema = "schemas/navigate.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "open_pod_logs"
+description = "Open OpenIDEA's native streaming CodeMirror Pod Logs editor tab following `kubectl logs -f` with Timestamps and Previous toggles."
+inputSchema = "schemas/open_pod_logs.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "open_resource_yaml"
+description = "Fetch a live cluster resource's YAML and open it in OpenIDEA's native CodeMirror YAML editor tab with Reload, Diff, and Save & Apply actions."
+inputSchema = "schemas/open_resource_yaml.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "open_shell"
+description = "Open an interactive native Terminal tab for a Pod exec/debug shell, Node host/debug shell, or kubectl port-forward session (asks for user confirmation)."
+inputSchema = "schemas/open_shell.schema.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "mutate_resource"
+description = "Perform a confirmation-gated Kubernetes cluster mutation: scale, rollout-restart, apply-manifest, delete, cordon, uncordon, trigger-cronjob, suspend-cronjob, or resume-cronjob."
+inputSchema = "schemas/mutate_resource.schema.json"
+readOnly = false
+destructive = true

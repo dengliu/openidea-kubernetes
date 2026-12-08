@@ -1,0 +1,56 @@
+{
+  "type": "object",
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": [
+        "scale",
+        "rollout-restart",
+        "apply-manifest",
+        "delete",
+        "cordon",
+        "uncordon",
+        "trigger-cronjob",
+        "suspend-cronjob",
+        "resume-cronjob"
+      ],
+      "description": "Cluster mutation action to execute."
+    },
+    "kind": {
+      "type": "string",
+      "description": "Resource kind (required for scale, rollout-restart, delete; optional for others)."
+    },
+    "name": {
+      "type": "string",
+      "description": "Resource name (required for all actions except apply-manifest)."
+    },
+    "namespace": {
+      "type": "string",
+      "description": "Namespace for namespaced resources; defaults to the currently selected namespace."
+    },
+    "context": {
+      "type": "string",
+      "description": "Optional kubeconfig context name; defaults to the currently selected context."
+    },
+    "replicas": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000,
+      "description": "Target replica count when action is `scale`."
+    },
+    "path": {
+      "type": "string",
+      "description": "Project-relative YAML file path to apply when action is `apply-manifest`."
+    },
+    "yaml": {
+      "type": "string",
+      "description": "Inline YAML manifest text to apply when action is `apply-manifest` (used if `path` is omitted)."
+    },
+    "force": {
+      "type": "boolean",
+      "description": "When true with action=`delete`, deletes with `--force --grace-period=0`."
+    }
+  },
+  "required": ["action"],
+  "additionalProperties": false
+}
