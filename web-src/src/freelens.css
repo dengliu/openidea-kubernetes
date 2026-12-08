@@ -1478,6 +1478,45 @@ button.fl-container-menu-item {
   font-size: 11px;
   color: var(--fl-fg);
   line-height: 1.1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.fl-node-metric-muted {
+  color: var(--fl-fg-muted);
+}
+
+.fl-disk-multi-badge {
+  display: inline-block;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  background: var(--fl-chip-bg);
+  color: var(--fl-fg-muted);
+}
+
+.fl-drawer-fs-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  max-width: 320px;
+}
+
+.fl-drawer-fs-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--fl-fg);
+}
+
+.fl-drawer-fs-sub {
+  color: var(--fl-fg-muted);
 }
 
 .fl-sched-badge {

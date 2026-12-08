@@ -28,6 +28,26 @@ export interface ContainerStateBadge {
   container_id?: string;
 }
 
+export interface NodeDiskVolume {
+  name: string;
+  used_bytes: number;
+  capacity_bytes: number;
+  available_bytes?: number;
+  inodes_used?: number;
+  inodes_total?: number;
+}
+
+export interface NodeMetricPatch {
+  name: string;
+  cpu?: string;
+  cpu_used?: string;
+  memory?: string;
+  mem_used?: string;
+  disk?: string;
+  disk_volumes?: NodeDiskVolume[];
+  disk_reason?: string;
+}
+
 export interface ClusterResource {
   kind: string;
   name: string;
@@ -42,6 +62,9 @@ export interface ClusterResource {
   container_states?: ContainerStateBadge[];
   cpu?: string;
   memory?: string;
+  disk?: string;
+  disk_volumes?: NodeDiskVolume[];
+  disk_reason?: string;
   restarts?: number;
   controlled_by_kind?: string;
   controlled_by_name?: string;

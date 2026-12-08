@@ -125,9 +125,56 @@ pub struct KubernetesPlugin {
     pub snapshot: Option<ClusterSnapshot>,
     pub content_tabs: std::collections::HashMap<String, ContentTabTarget>,
     pub watches: WatchManager,
+    pub node_metrics_cache:
+        std::collections::HashMap<(String, String), kubectl::ContextNodeMetricsCache>,
 }
 
 impl KubernetesPlugin {
+    fn node_metrics_cache_key(cfg: &KubeConfigState) -> (String, String) {
+        (
+            cfg.kubeconfig.trim().to_owned(),
+            cfg.context.trim().to_owned(),
+        )
+    }
+
+    fn preserve_watch_node_metrics(
+        resource: &mut kubectl::ClusterResource,
+        existing: &kubectl::ClusterResource,
+    ) {
+        if resource.kind == "Node" {
+            if (!kubectl::has_live_metric_usage(&resource.cpu)
+                && kubectl::has_live_metric_usage(&existing.cpu))
+                || (resource.cpu.is_empty() && !existing.cpu.is_empty())
+            {
+                resource.cpu = existing.cpu.clone();
+            }
+            if (!kubectl::has_live_metric_usage(&resource.memory)
+                && kubectl::has_live_metric_usage(&existing.memory))
+                || (resource.memory.is_empty() && !existing.memory.is_empty())
+            {
+                resource.memory = existing.memory.clone();
+            }
+            if !existing.disk_volumes.is_empty() || kubectl::has_live_metric_usage(&existing.disk) {
+                resource.disk = existing.disk.clone();
+                resource.disk_volumes = existing.disk_volumes.clone();
+                resource.disk_reason = existing.disk_reason.clone();
+            } else {
+                if resource.disk.is_empty() && !existing.disk.is_empty() {
+                    resource.disk = existing.disk.clone();
+                }
+                if resource.disk_reason.is_empty() && !existing.disk_reason.is_empty() {
+                    resource.disk_reason = existing.disk_reason.clone();
+                }
+            }
+        } else {
+            if resource.cpu.is_empty() && !existing.cpu.is_empty() {
+                resource.cpu = existing.cpu.clone();
+            }
+            if resource.memory.is_empty() && !existing.memory.is_empty() {
+                resource.memory = existing.memory.clone();
+            }
+        }
+    }
     fn project_index_key(project: Option<&Project>, fallback_doc_path: Option<&str>) -> String {
         if let Some(proj) = project
             && let Ok(r) = proj.root()
@@ -647,14 +694,29 @@ impl KubernetesPlugin {
                                     && r.namespace == resource.namespace
                                     && r.name == resource.name
                             }) {
-                                if resource.cpu.is_empty() && !existing.cpu.is_empty() {
-                                    resource.cpu = existing.cpu.clone();
-                                }
-                                if resource.memory.is_empty() && !existing.memory.is_empty() {
-                                    resource.memory = existing.memory.clone();
+                                Self::preserve_watch_node_metrics(&mut resource, existing);
+                                if resource.kind == "Node"
+                                    && let Some(cache) = self
+                                        .node_metrics_cache
+                                        .get(&Self::node_metrics_cache_key(cfg))
+                                {
+                                    kubectl::apply_cached_metrics_to_node_resource(
+                                        &mut resource,
+                                        cache,
+                                    );
                                 }
                                 *existing = (*resource).clone();
                             } else {
+                                if resource.kind == "Node"
+                                    && let Some(cache) = self
+                                        .node_metrics_cache
+                                        .get(&Self::node_metrics_cache_key(cfg))
+                                {
+                                    kubectl::apply_cached_metrics_to_node_resource(
+                                        &mut resource,
+                                        cache,
+                                    );
+                                }
                                 snap.resources.push((*resource).clone());
                             }
                             if resource.kind == "Namespace"
@@ -778,7 +840,7 @@ impl KubernetesPlugin {
             for frame in frames {
                 match frame {
                     ParsedWatchFrame::ResourceUpsert {
-                        resource,
+                        mut resource,
                         raw_object_json,
                         ..
                     } => {
@@ -789,15 +851,18 @@ impl KubernetesPlugin {
                                     && r.name == resource.name
                             })
                         {
-                            let prev_cpu = existing.cpu.clone();
-                            let prev_mem = existing.memory.clone();
+                            Self::preserve_watch_node_metrics(&mut resource, existing);
+                            if resource.kind == "Node"
+                                && let Some(cache) = self
+                                    .node_metrics_cache
+                                    .get(&Self::node_metrics_cache_key(cfg))
+                            {
+                                kubectl::apply_cached_metrics_to_node_resource(
+                                    &mut resource,
+                                    cache,
+                                );
+                            }
                             *existing = (*resource).clone();
-                            if existing.cpu.is_empty() {
-                                existing.cpu = prev_cpu;
-                            }
-                            if existing.memory.is_empty() {
-                                existing.memory = prev_mem;
-                            }
                         }
                         if !upserts.iter().any(|u| {
                             u.kind == resource.kind
@@ -987,7 +1052,7 @@ impl KubernetesPlugin {
         let op = v.get("op").and_then(Value::as_str).unwrap_or("");
         let _task = match op {
             "poll-category" | "poll-watch" | "stop-drawer-watch" | "get-column-layouts"
-            | "save-column-layout" => None,
+            | "save-column-layout" | "fetch-node-metrics" => None,
             "search-category" => Some(host::begin_task("Kubernetes: Searching cluster…", true)),
             _ => Some(host::begin_task("Kubernetes", false)),
         };
@@ -1093,6 +1158,10 @@ impl KubernetesPlugin {
                     self.ensure_catalog_loaded(&project, &mut cfg);
                     self.watches.stop_category();
                     self.watches.stop_proxy();
+                    if cat == "Node" {
+                        self.node_metrics_cache
+                            .remove(&Self::node_metrics_cache_key(&cfg));
+                    }
                     if let Some(ref mut snap) = self.snapshot {
                         fetch_namespaces_into_snapshot(&project, &cfg, snap);
                         fetch_category_with_options(
@@ -1105,11 +1174,19 @@ impl KubernetesPlugin {
                                 ..FetchOptions::default()
                             },
                         );
+                        if cat == "Node"
+                            && let Some(cache) = self
+                                .node_metrics_cache
+                                .get(&Self::node_metrics_cache_key(&cfg))
+                        {
+                            kubectl::hydrate_snapshot_node_metrics(snap, cache);
+                        }
                     }
                     self.sync_category_watch(&project, &cfg, cat);
                     self.post_snapshot(false);
                 } else {
                     self.watches.stop_all();
+                    self.node_metrics_cache.clear();
                     self.invalidate_project_index(Some(&project));
                     self.refresh_cluster(&project);
                     self.post_state(ctx);
@@ -1154,6 +1231,8 @@ impl KubernetesPlugin {
                     cfg.context = c.to_owned();
                     cfg.set_namespaces([default_ns.as_str()]);
                     cfg.persist_scope();
+                    self.node_metrics_cache
+                        .remove(&Self::node_metrics_cache_key(&cfg));
 
                     if let Some(cat) = v.get("category").and_then(Value::as_str) {
                         let req_limit = v
@@ -1320,6 +1399,13 @@ impl KubernetesPlugin {
                                 page_index,
                             },
                         );
+                        if cat == "Node"
+                            && let Some(cache) = self
+                                .node_metrics_cache
+                                .get(&Self::node_metrics_cache_key(&cfg))
+                        {
+                            kubectl::hydrate_snapshot_node_metrics(snap, cache);
+                        }
                     }
                     self.sync_category_watch(&project, &cfg, cat);
                 }
@@ -1380,6 +1466,62 @@ impl KubernetesPlugin {
             }
             "stop-drawer-watch" => {
                 self.watches.stop_drawer();
+            }
+            "fetch-node-metrics" => {
+                let project = resolve_project(ctx)?;
+                let mut cfg = KubeConfigState::load();
+                self.ensure_catalog_loaded(&project, &mut cfg);
+                if let Some(req_ctx) = v
+                    .get("context")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    && !cfg.context.trim().is_empty()
+                    && req_ctx != cfg.context.trim()
+                {
+                    return Ok(());
+                }
+                let node_names: Vec<String> = v
+                    .get("nodeNames")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let include_cluster_top = v
+                    .get("includeClusterTop")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let force = v.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let cache_key = Self::node_metrics_cache_key(&cfg);
+                let ctx_name = cfg.context.clone();
+                let is_cancelled = || _task.as_ref().is_some_and(|t| t.is_cancelled());
+                let cache = self.node_metrics_cache.entry(cache_key).or_default();
+                let snap = self.snapshot.get_or_insert_with(ClusterSnapshot::default);
+                kubectl::fetch_node_metrics_batch(
+                    &project,
+                    &mut self.watches,
+                    &cfg,
+                    cache,
+                    snap,
+                    &node_names,
+                    include_cluster_top,
+                    force,
+                    &is_cancelled,
+                    &mut |nodes, top_unavailable, nodes_proxy_forbidden, has_more, done| {
+                        Self::send_view_payload(json!({
+                            "op": "node-metrics",
+                            "context": ctx_name,
+                            "topUnavailable": top_unavailable,
+                            "nodesProxyForbidden": nodes_proxy_forbidden,
+                            "hasMore": has_more,
+                            "done": done,
+                            "nodes": nodes,
+                        }));
+                    },
+                );
             }
             "search-category" => {
                 let project = resolve_project(ctx)?;
@@ -1625,7 +1767,46 @@ impl KubernetesPlugin {
                             "drawerWatching": self.watches.drawer_stream.is_some(),
                         });
                         let _ = host::post_view_message(VIEW_ID, &msg.to_string());
-                        let extras = fetch_resource_extras(&project, &cfg, kind, ns, name, &out);
+                        let mut extras =
+                            fetch_resource_extras(&project, &cfg, kind, ns, name, &out);
+                        if kind == "Node" {
+                            let cache_key = Self::node_metrics_cache_key(&cfg);
+                            let cache = self.node_metrics_cache.entry(cache_key).or_default();
+                            let (vols, reason) = kubectl::fetch_single_node_disk_for_drawer(
+                                &project,
+                                &mut self.watches,
+                                &cfg,
+                                cache,
+                                self.snapshot.as_mut(),
+                                name,
+                            );
+                            if let Some(obj) = extras.as_object_mut() {
+                                obj.insert("nodeDiskVolumes".into(), json!(vols));
+                                obj.insert("nodeDiskReason".into(), json!(reason));
+                            }
+                            if let Some(snap) = self.snapshot.as_ref()
+                                && let Some(r) = snap
+                                    .resources
+                                    .iter()
+                                    .find(|r| r.kind == "Node" && r.name == name)
+                            {
+                                Self::send_view_payload(json!({
+                                    "op": "node-metrics",
+                                    "context": cfg.context,
+                                    "topUnavailable": cache.top_unavailable,
+                                    "nodesProxyForbidden": cache.nodes_proxy_forbidden,
+                                    "hasMore": false,
+                                    "nodes": [{
+                                        "name": r.name,
+                                        "cpu": r.cpu,
+                                        "memory": r.memory,
+                                        "disk": r.disk,
+                                        "disk_volumes": r.disk_volumes,
+                                        "disk_reason": r.disk_reason,
+                                    }],
+                                }));
+                            }
+                        }
                         let _ = host::post_view_message(VIEW_ID, &extras.to_string());
                     }
                     Err(e) => {
@@ -4116,7 +4297,7 @@ aks-gpu-002   Ready,SchedulingDisabled   control-plane   31d   v1.31.2   10.10.1
             assert_eq!(node.controlled_by_kind, "Standard_ND96amsr_A100_v4");
             assert_eq!(node.controlled_by_name, "gpupool");
             assert_eq!(node.restarts, 1);
-            assert_eq!(node.cpu, "0.00/96.00");
+            assert_eq!(node.cpu, "—/96.00");
             assert_eq!(snap.page_info["Node"].remaining_count, Some(2123));
         }
 
@@ -6503,5 +6684,356 @@ rawExpr: \"{literal: text}\" # quoted scalar, not a flow map
                 .any(|d| d.path == tpl_doc.path && d.range.start.line == 0),
             "expected reverse link from nested flow key to template, got {rev_defs:?}"
         );
+    }
+
+    #[test]
+    fn parses_kube_quantities_cadvisor_multi_volume_and_stats_summary_fallback() {
+        // 1. Quantity parsing: binary, decimal SI, raw bytes, and compact Gi/Ti formatting
+        assert!((kubectl::parse_kube_bytes("259966896Ki") - 266_206_101_504.0).abs() < 1.0);
+        assert!((kubectl::parse_kube_bytes("239585490957") - 239_585_490_957.0).abs() < 1.0);
+        assert!((kubectl::parse_kube_bytes("250G") - 250_000_000_000.0).abs() < 1.0);
+        assert!((kubectl::parse_kube_bytes("1.5Ti") - 1.5 * 1024.0_f64.powi(4)).abs() < 1.0);
+        assert_eq!(
+            kubectl::format_kube_storage_bytes(266_206_101_504.0),
+            "247.9Gi"
+        );
+        assert_eq!(
+            kubectl::format_kube_storage_bytes(15_236_062_969_856.0),
+            "13.9Ti"
+        );
+        assert!((kubectl::parse_kube_cores("1134028146n") - 1.134028146).abs() < 1e-6);
+        assert!((kubectl::parse_kube_cores("126620m") - 126.62).abs() < 1e-6);
+
+        // 2. cAdvisor host filesystem discovery (gzipped) on a multi-volume NVMe GPU node:
+        //    filters out virtual/tmpfs/network/boot/container entries and sorts hottest-first
+        let cadvisor_text = r#"
+# HELP container_fs_limit_bytes Number of bytes that can be consumed by the container on this filesystem.
+container_fs_limit_bytes{container="",device="/dev/md0",id="/",image="",name="",namespace="",pod=""} 1.5236062969856e+13 1796761414696
+container_fs_usage_bytes{container="",device="/dev/md0",id="/",image="",name="",namespace="",pod=""} 5.07129606144e+11 1796761414696
+container_fs_inodes_total{container="",device="/dev/md0",id="/",image="",name="",namespace="",pod=""} 4.68697088e+08 1796761414696
+container_fs_inodes_free{container="",device="/dev/md0",id="/",image="",name="",namespace="",pod=""} 4.68428925e+08 1796761414696
+container_fs_limit_bytes{container="",device="/dev/root",id="/",image="",name="",namespace="",pod=""} 2.129040162816e+12 1796761414696
+container_fs_usage_bytes{container="",device="/dev/root",id="/",image="",name="",namespace="",pod=""} 3.43618883584e+11 1796761414696
+container_fs_inodes_total{container="",device="/dev/root",id="/",image="",name="",namespace="",pod=""} 2.68304384e+08 1796761414696
+container_fs_inodes_free{container="",device="/dev/root",id="/",image="",name="",namespace="",pod=""} 2.65128086e+08 1796761414696
+container_fs_limit_bytes{container="",device="/dev/sda1",id="/",image="",name="",namespace="",pod=""} 1.08109907968e+12 1796761414696
+container_fs_usage_bytes{container="",device="/dev/sda1",id="/",image="",name="",namespace="",pod=""} 1.519616e+06 1796761414696
+container_fs_limit_bytes{container="",device="/dev/nvme1n1p15",id="/",image="",name="",namespace="",pod=""} 1.02185984e+08 1796761414696
+container_fs_usage_bytes{container="",device="/dev/nvme1n1p15",id="/",image="",name="",namespace="",pod=""} 6.63808e+06 1796761414696
+container_fs_limit_bytes{container="",device="/dev/shm",id="/",image="",name="",namespace="",pod=""} 4.63262580736e+11 1796761414696
+container_fs_limit_bytes{container="",device="/run",id="/",image="",name="",namespace="",pod=""} 1.85305071616e+11 1796761414696
+container_fs_limit_bytes{container="",device="tmpfs",id="/",image="",name="",namespace="",pod=""} 1.0e+10 1796761414696
+container_fs_limit_bytes{container="",device="10.0.0.5:/export/data",id="/",image="",name="",namespace="",pod=""} 5.0e+12 1796761414696
+container_fs_limit_bytes{container="",device="//smb/share",id="/",image="",name="",namespace="",pod=""} 5.0e+12 1796761414696
+container_fs_limit_bytes{container="app",device="/dev/root",id="/kubepods/pod1",image="img",name="c",namespace="default",pod="pod1"} 9.0e+12 1796761414696
+"#;
+        let mut gz_encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz_encoder, cadvisor_text.as_bytes()).unwrap();
+        let gz_cadvisor = gz_encoder.finish().unwrap();
+
+        let vols = kubectl::parse_cadvisor_host_disks_bytes(&gz_cadvisor).unwrap();
+        let names: Vec<&str> = vols.iter().map(|v| v.name.as_str()).collect();
+        // /dev/root is 16.1% full (hottest), /dev/md0 is 3.3% full, /dev/sda1 is ~0%;
+        // /dev/nvme1n1p15 (<2GiB), /dev/shm, /run, tmpfs, NFS, SMB, and pod cgroup must be excluded.
+        assert_eq!(names, vec!["/dev/root", "/dev/md0", "/dev/sda1"]);
+        assert_eq!(vols[0].inodes_total, Some(268_304_384));
+        assert_eq!(vols[0].inodes_used, Some(268_304_384 - 265_128_086));
+        assert_eq!(kubectl::format_node_disk_summary(&vols), "320.0Gi/1.9Ti");
+
+        // 3. Tiny single-disk VM (<2 GiB) retains its sole disk when no larger disk exists
+        let tiny_cadvisor = r#"
+container_fs_limit_bytes{container="",device="/dev/vda1",id="/",image="",name="",namespace="",pod=""} 1073741824 1
+container_fs_usage_bytes{container="",device="/dev/vda1",id="/",image="",name="",namespace="",pod=""} 536870912 1
+"#;
+        let tiny_vols = kubectl::parse_cadvisor_host_disks_bytes(tiny_cadvisor.as_bytes()).unwrap();
+        assert_eq!(tiny_vols.len(), 1);
+        assert_eq!(tiny_vols[0].name, "/dev/vda1");
+
+        // 4. stats/summary fallback: single-disk deduplicates nodefs == imagefs; split-disk retains both
+        let single_disk_summary = r#"{
+            "node": {
+                "cpu": {"usageNanoCores": 1054917863},
+                "memory": {"workingSetBytes": 6557163520},
+                "fs": {"availableBytes": 230577598464, "capacityBytes": 266206101504, "usedBytes": 35611725824, "inodes": 33030144, "inodesUsed": 428461},
+                "runtime": {
+                    "imageFs": {"availableBytes": 230577598464, "capacityBytes": 266206101504, "usedBytes": 19183648768, "inodes": 33030144, "inodesUsed": 342100}
+                }
+            }
+        }"#;
+        let single =
+            kubectl::parse_kubelet_stats_summary_bytes(single_disk_summary.as_bytes()).unwrap();
+        assert_eq!(single.disk_volumes.len(), 1);
+        assert_eq!(single.disk_volumes[0].name, "nodefs");
+        assert!((single.cpu_cores.unwrap() - 1.054917863).abs() < 1e-6);
+        assert!((single.mem_bytes.unwrap() - 6_557_163_520.0).abs() < 1.0);
+
+        let split_disk_summary = r#"{
+            "node": {
+                "fs": {"availableBytes": 13960000000000, "capacityBytes": 15236062969856, "usedBytes": 507129606144, "inodes": 468697088, "inodesUsed": 3050},
+                "runtime": {
+                    "imageFs": {"availableBytes": 1827657715712, "capacityBytes": 2129040162816, "usedBytes": 204700000000, "inodes": 268304384, "inodesUsed": 2523972}
+                }
+            }
+        }"#;
+        let split =
+            kubectl::parse_kubelet_stats_summary_bytes(split_disk_summary.as_bytes()).unwrap();
+        assert_eq!(split.disk_volumes.len(), 2);
+        // imagefs (9.6%) sorts hotter than nodefs (3.3%)
+        assert_eq!(split.disk_volumes[0].name, "imagefs");
+        assert_eq!(split.disk_volumes[1].name, "nodefs");
+    }
+
+    #[test]
+    fn fetch_node_metrics_hydrates_large_cluster_top_cadvisor_fallback_and_403_short_circuit() {
+        use openidea_plugin::HttpResponse;
+        use std::sync::{Arc, Mutex};
+
+        let fetched_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let fetched_urls_cb = fetched_urls.clone();
+        let force_403: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let force_403_cb = force_403.clone();
+
+        let metrics_json = r#"{
+            "kind": "NodeMetricsList",
+            "apiVersion": "metrics.k8s.io/v1beta1",
+            "items": [
+                {"metadata": {"name": "gpu-node-0"}, "usage": {"cpu": "7240m", "memory": "78540Mi"}},
+                {"metadata": {"name": "win-node-1"}, "usage": {"cpu": "1500m", "memory": "8192Mi"}}
+            ]
+        }"#;
+        let mut gz_top = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz_top, metrics_json.as_bytes()).unwrap();
+        let gz_top_bytes = gz_top.finish().unwrap();
+
+        let gpu_cadvisor = r#"
+container_fs_limit_bytes{container="",device="/dev/md0",id="/",image="",name="",namespace="",pod=""} 15236062969856 1
+container_fs_usage_bytes{container="",device="/dev/md0",id="/",image="",name="",namespace="",pod=""} 507129606144 1
+container_fs_limit_bytes{container="",device="/dev/root",id="/",image="",name="",namespace="",pod=""} 2129040162816 1
+container_fs_usage_bytes{container="",device="/dev/root",id="/",image="",name="",namespace="",pod=""} 343618883584 1
+"#;
+        let win_stats = r#"{
+            "node": {
+                "fs": {"capacityBytes": 266206101504, "usedBytes": 133103050752, "availableBytes": 133103050752}
+            }
+        }"#;
+
+        let host = install_mock_with_kubectl();
+        host.on_process("kubectl", move |args, _stdin| {
+            let joined = args.join(" ");
+            let stdout = if joined.contains("config view") {
+                KUBECONFIG_JSON.to_owned()
+            } else if joined.contains("get namespaces --no-headers") {
+                "default Active 30d\n".to_owned()
+            } else if joined.contains("/api/v1/nodes?limit=200") {
+                r#"{
+                    "kind": "NodeList",
+                    "metadata": {"resourceVersion": "5000", "continue": "page-2", "remainingItemCount": 3562},
+                    "items": [
+                        {
+                            "metadata": {"name": "gpu-node-0", "creationTimestamp": "2026-11-12T10:00:00Z"},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "capacity": {"cpu": "128", "memory": "904809728Ki", "ephemeral-storage": "14878967744Ki"},
+                                "allocatable": {"cpu": "126620m", "memory": "899536128Ki", "ephemeral-storage": "13712456650167"}
+                            }
+                        },
+                        {
+                            "metadata": {"name": "win-node-1", "creationTimestamp": "2026-11-12T10:00:00Z"},
+                            "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "capacity": {"cpu": "8", "memory": "32Gi", "ephemeral-storage": "259966896Ki"},
+                                "allocatable": {"cpu": "7820m", "memory": "27585300Ki", "ephemeral-storage": "239585490957"}
+                            }
+                        }
+                    ]
+                }"#
+                .to_owned()
+            } else {
+                String::new()
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout,
+                stderr: String::new(),
+            })
+        });
+
+        host.on_fetch(move |req| {
+            fetched_urls_cb.lock().unwrap().push(req.url.clone());
+            if req.url.contains("/apis/metrics.k8s.io/v1beta1/nodes") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![("content-encoding".into(), "gzip".into())],
+                    body: gz_top_bytes.clone(),
+                });
+            }
+            if *force_403_cb.lock().unwrap() {
+                return Ok(HttpResponse {
+                    status: 403,
+                    headers: vec![],
+                    body: b"Forbidden".to_vec(),
+                });
+            }
+            if req.url.contains("/nodes/gpu-node-0/proxy/metrics/cadvisor") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: gpu_cadvisor.as_bytes().to_vec(),
+                });
+            }
+            if req.url.contains("/nodes/win-node-1/proxy/metrics/cadvisor") {
+                return Ok(HttpResponse {
+                    status: 404,
+                    headers: vec![],
+                    body: b"not found".to_vec(),
+                });
+            }
+            if req.url.contains("/nodes/win-node-1/proxy/stats/summary") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: win_stats.as_bytes().to_vec(),
+                });
+            }
+            panic!("unexpected proxy URL: {}", req.url);
+        });
+
+        let mut plugin = KubernetesPlugin::default();
+        plugin
+            .activate(&host.context("dengliu.kubernetes"))
+            .unwrap();
+
+        // 1. Load large-cluster Nodes page 1 (3,564 total): initial rows have `—/<total>` placeholders
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"load-category","category":"Node","limit":200}"#.into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        {
+            let snap = plugin.snapshot.as_ref().unwrap();
+            let gpu = snap
+                .resources
+                .iter()
+                .find(|r| r.name == "gpu-node-0")
+                .unwrap();
+            assert_eq!(gpu.cpu, "—/126.62");
+            assert_eq!(gpu.memory, "—/857.9Gi");
+            assert_eq!(gpu.disk, "—/13.9Ti");
+        }
+
+        // 2. Fetch live metrics via ephemeral proxy: gzipped NodeMetrics + cAdvisor + stats/summary fallback
+        let proxy_child = host::start(
+            &host::Command::new("kubectl").args(["proxy", "--port=0"]),
+            None,
+        )
+        .unwrap();
+        plugin
+            .watches
+            .install_test_proxy("", "prod-east", 52001, proxy_child);
+
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"fetch-node-metrics","context":"prod-east","nodeNames":["gpu-node-0","win-node-1"],"includeClusterTop":true}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+
+        assert!(
+            plugin.watches.api_proxy.is_none(),
+            "ephemeral kubectl proxy must be stopped right after fetch-node-metrics completes"
+        );
+        {
+            let snap = plugin.snapshot.as_ref().unwrap();
+            let gpu = snap
+                .resources
+                .iter()
+                .find(|r| r.name == "gpu-node-0")
+                .unwrap();
+            assert_eq!(gpu.cpu, "7.24/126.62");
+            assert_eq!(gpu.memory, "76.7Gi/857.9Gi");
+            assert_eq!(gpu.disk, "320.0Gi/1.9Ti");
+            assert_eq!(gpu.disk_volumes.len(), 2);
+            assert_eq!(gpu.disk_volumes[0].name, "/dev/root");
+            assert_eq!(gpu.disk_volumes[1].name, "/dev/md0");
+
+            let win = snap
+                .resources
+                .iter()
+                .find(|r| r.name == "win-node-1")
+                .unwrap();
+            assert_eq!(win.cpu, "1.50/7.82");
+            assert_eq!(win.memory, "8.0Gi/26.3Gi");
+            assert_eq!(win.disk, "124.0Gi/247.9Gi");
+            assert_eq!(win.disk_volumes.len(), 1);
+            assert_eq!(win.disk_volumes[0].name, "nodefs");
+        }
+
+        // 3. Second call within TTL hits in-memory cache with 0 network requests
+        let fetches_before_cache_hit = fetched_urls.lock().unwrap().len();
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"fetch-node-metrics","context":"prod-east","nodeNames":["gpu-node-0","win-node-1"],"includeClusterTop":true}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert_eq!(
+            fetched_urls.lock().unwrap().len(),
+            fetches_before_cache_hit,
+            "fresh TTL cache must avoid re-querying kube-apiserver"
+        );
+
+        // 4. On HTTP 403 RBAC denial, stop probing remaining nodes immediately and populate disk_reason
+        *force_403.lock().unwrap() = true;
+        fetched_urls.lock().unwrap().clear();
+        let proxy_child_2 = host::start(
+            &host::Command::new("kubectl").args(["proxy", "--port=0"]),
+            None,
+        )
+        .unwrap();
+        plugin
+            .watches
+            .install_test_proxy("", "prod-east", 52002, proxy_child_2);
+        for r in plugin.snapshot.as_mut().unwrap().resources.iter_mut() {
+            r.disk = "—/247.9Gi".into();
+            r.disk_volumes.clear();
+            r.disk_reason.clear();
+        }
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"fetch-node-metrics","context":"prod-east","nodeNames":["gpu-node-0","win-node-1"],"includeClusterTop":true,"force":true}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        let urls_after_403 = fetched_urls.lock().unwrap().clone();
+        assert!(
+            !urls_after_403.iter().any(|u| u.contains("win-node-1")),
+            "HTTP 403 on first node must short-circuit probing remaining nodes: {urls_after_403:?}"
+        );
+        {
+            let snap = plugin.snapshot.as_ref().unwrap();
+            let win = snap
+                .resources
+                .iter()
+                .find(|r| r.name == "win-node-1")
+                .unwrap();
+            assert_eq!(win.disk, "—/247.9Gi");
+            assert!(win.disk_reason.contains("nodes/proxy"));
+        }
     }
 }

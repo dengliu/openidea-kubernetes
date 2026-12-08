@@ -256,6 +256,20 @@ pub struct ContainerStateBadge {
     pub container_id: String,
 }
 
+/// Usage snapshot of one real mounted filesystem/volume on a Kubernetes Node.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDiskVolume {
+    pub name: String,
+    pub used_bytes: u64,
+    pub capacity_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inodes_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inodes_total: Option<u64>,
+}
+
 /// Summary of one Kubernetes resource returned by `kubectl get`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterResource {
@@ -276,6 +290,12 @@ pub struct ClusterResource {
     pub cpu: String,
     #[serde(default)]
     pub memory: String,
+    #[serde(default)]
+    pub disk: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_volumes: Vec<NodeDiskVolume>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disk_reason: String,
     #[serde(default)]
     pub restarts: u64,
     #[serde(default)]
@@ -1375,6 +1395,7 @@ fn parse_raw_resource_item(item: RawResourceItem) -> Option<ClusterResource> {
     let mut qos = st.qos_class.clone().unwrap_or_default();
     let mut cpu = String::new();
     let mut memory = String::new();
+    let mut disk = String::new();
 
     let carr = spec.containers.as_ref().or_else(|| {
         spec.template
@@ -1847,13 +1868,27 @@ fn parse_raw_resource_item(item: RawResourceItem) -> Option<ClusterResource> {
             let alloc_map = st.allocatable.as_ref().or(st.capacity.as_ref());
             if let Some(m) = alloc_map {
                 let alloc_cpu = m.get("cpu").map(|v| parse_kube_cores(v)).unwrap_or(0.0);
-                let alloc_mem = m.get("memory").map(|v| parse_kube_gi(v)).unwrap_or(0.0);
+                let alloc_mem_bytes = m.get("memory").map(|v| parse_kube_bytes(v)).unwrap_or(0.0);
                 if alloc_cpu > 0.0 {
-                    cpu = format!("0.00/{alloc_cpu:.2}");
+                    cpu = format!("—/{alloc_cpu:.2}");
                 }
-                if alloc_mem > 0.0 {
-                    memory = format!("0.0Gi/{alloc_mem:.1}Gi");
+                if alloc_mem_bytes > 0.0 {
+                    memory = format!("—/{}", format_kube_storage_bytes(alloc_mem_bytes));
                 }
+            }
+            let disk_cap_bytes = st
+                .capacity
+                .as_ref()
+                .and_then(|m| m.get("ephemeral-storage"))
+                .or_else(|| {
+                    st.allocatable
+                        .as_ref()
+                        .and_then(|m| m.get("ephemeral-storage"))
+                })
+                .map(|v| parse_kube_bytes(v))
+                .unwrap_or(0.0);
+            if disk_cap_bytes > 0.0 {
+                disk = format!("—/{}", format_kube_storage_bytes(disk_cap_bytes));
             }
         }
         "Namespace" => {
@@ -1978,6 +2013,9 @@ fn parse_raw_resource_item(item: RawResourceItem) -> Option<ClusterResource> {
         container_states,
         cpu,
         memory,
+        disk,
+        disk_volumes: Vec::new(),
+        disk_reason: String::new(),
         restarts,
         controlled_by_kind,
         controlled_by_name,
@@ -2778,15 +2816,53 @@ fn fetch_namespaces_table_fallback(
     }
 }
 
-const NODE_COLUMNS_SPEC: &str = "custom-columns=NAME:.metadata.name,TAINTS:.spec.taints[*].key,UNSCHED:.spec.unschedulable,VERSION:.status.nodeInfo.kubeletVersion,KERNEL:.status.nodeInfo.kernelVersion,IP:.status.addresses[?(@.type==\"InternalIP\")].address,ALLOC_CPU:.status.allocatable.cpu,ALLOC_MEM:.status.allocatable.memory,COND_TYPES:.status.conditions[*].type,COND_STATUS:.status.conditions[*].status,INSTANCE:.metadata.labels.node\\.kubernetes\\.io/instance-type,POOL:.metadata.labels.kubernetes\\.azure\\.com/agentpool,AGE:.metadata.creationTimestamp";
+const NODE_COLUMNS_SPEC: &str = "custom-columns=NAME:.metadata.name,TAINTS:.spec.taints[*].key,UNSCHED:.spec.unschedulable,VERSION:.status.nodeInfo.kubeletVersion,KERNEL:.status.nodeInfo.kernelVersion,IP:.status.addresses[?(@.type==\"InternalIP\")].address,ALLOC_CPU:.status.allocatable.cpu,ALLOC_MEM:.status.allocatable.memory,COND_TYPES:.status.conditions[*].type,COND_STATUS:.status.conditions[*].status,INSTANCE:.metadata.labels.node\\.kubernetes\\.io/instance-type,POOL:.metadata.labels.kubernetes\\.azure\\.com/agentpool,AGE:.metadata.creationTimestamp,CAP_DISK:.status.capacity.ephemeral-storage,ALLOC_DISK:.status.allocatable.ephemeral-storage";
 
-fn parse_kube_cores(raw: &str) -> f64 {
+/// Preserved Node metric fields carried across table refreshes and searches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrevNodeMetrics {
+    pub cpu: String,
+    pub memory: String,
+    pub disk: String,
+    pub disk_volumes: Vec<NodeDiskVolume>,
+    pub disk_reason: String,
+}
+
+fn collect_prev_node_metrics(snap: &ClusterSnapshot) -> BTreeMap<String, PrevNodeMetrics> {
+    snap.resources
+        .iter()
+        .filter(|r| {
+            r.kind == "Node"
+                && (!r.cpu.is_empty()
+                    || !r.memory.is_empty()
+                    || !r.disk.is_empty()
+                    || !r.disk_volumes.is_empty()
+                    || !r.disk_reason.is_empty())
+        })
+        .map(|r| {
+            (
+                r.name.clone(),
+                PrevNodeMetrics {
+                    cpu: r.cpu.clone(),
+                    memory: r.memory.clone(),
+                    disk: r.disk.clone(),
+                    disk_volumes: r.disk_volumes.clone(),
+                    disk_reason: r.disk_reason.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+pub fn parse_kube_cores(raw: &str) -> f64 {
     let s = clean_col(raw.trim());
     if s.is_empty() {
         return 0.0;
     }
     if let Some(m) = s.strip_suffix('m') {
         m.parse::<f64>().unwrap_or(0.0) / 1000.0
+    } else if let Some(u) = s.strip_suffix('u') {
+        u.parse::<f64>().unwrap_or(0.0) / 1_000_000.0
     } else if let Some(n) = s.strip_suffix('n') {
         n.parse::<f64>().unwrap_or(0.0) / 1_000_000_000.0
     } else {
@@ -2794,22 +2870,101 @@ fn parse_kube_cores(raw: &str) -> f64 {
     }
 }
 
-fn parse_kube_gi(raw: &str) -> f64 {
+/// Parses a Kubernetes quantity string (binary `Ki`/`Mi`/`Gi`/`Ti`/`Pi`/`Ei`,
+/// decimal SI `k`/`M`/`G`/`T`/`P`/`E`, or plain byte numbers) into bytes.
+pub fn parse_kube_bytes(raw: &str) -> f64 {
     let s = clean_col(raw.trim());
     if s.is_empty() {
         return 0.0;
     }
-    if let Some(ki) = s.strip_suffix("Ki") {
-        ki.parse::<f64>().unwrap_or(0.0) / (1024.0 * 1024.0)
-    } else if let Some(mi) = s.strip_suffix("Mi") {
-        mi.parse::<f64>().unwrap_or(0.0) / 1024.0
-    } else if let Some(gi) = s.strip_suffix("Gi") {
-        gi.parse::<f64>().unwrap_or(0.0)
-    } else if let Some(ti) = s.strip_suffix("Ti") {
-        ti.parse::<f64>().unwrap_or(0.0) * 1024.0
+    let (num_str, mult) = if let Some(v) = s.strip_suffix("Ki") {
+        (v, 1024.0_f64)
+    } else if let Some(v) = s.strip_suffix("Mi") {
+        (v, 1024.0_f64.powi(2))
+    } else if let Some(v) = s.strip_suffix("Gi") {
+        (v, 1024.0_f64.powi(3))
+    } else if let Some(v) = s.strip_suffix("Ti") {
+        (v, 1024.0_f64.powi(4))
+    } else if let Some(v) = s.strip_suffix("Pi") {
+        (v, 1024.0_f64.powi(5))
+    } else if let Some(v) = s.strip_suffix("Ei") {
+        (v, 1024.0_f64.powi(6))
+    } else if let Some(v) = s.strip_suffix('k').or_else(|| s.strip_suffix('K')) {
+        (v, 1_000.0_f64)
+    } else if let Some(v) = s.strip_suffix('M') {
+        (v, 1_000.0_f64.powi(2))
+    } else if let Some(v) = s.strip_suffix('G') {
+        (v, 1_000.0_f64.powi(3))
+    } else if let Some(v) = s.strip_suffix('T') {
+        (v, 1_000.0_f64.powi(4))
+    } else if let Some(v) = s.strip_suffix('P') {
+        (v, 1_000.0_f64.powi(5))
+    } else if let Some(v) = s.strip_suffix('E') {
+        (v, 1_000.0_f64.powi(6))
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 0.001_f64)
     } else {
-        s.parse::<f64>().unwrap_or(0.0) / (1024.0 * 1024.0 * 1024.0)
+        (s, 1.0_f64)
+    };
+    let n = num_str.trim().parse::<f64>().unwrap_or(0.0);
+    if n.is_finite() && n > 0.0 {
+        n * mult
+    } else {
+        0.0
     }
+}
+
+fn parse_kube_gi(raw: &str) -> f64 {
+    parse_kube_bytes(raw) / (1024.0 * 1024.0 * 1024.0)
+}
+
+/// Formats byte quantities concisely for compact Node metric cells (`Gi` below `1024 GiB`, `Ti` at/above `1024 GiB`).
+pub fn format_kube_storage_bytes(bytes: f64) -> String {
+    if !bytes.is_finite() || bytes <= 0.0 {
+        return "0.0Gi".into();
+    }
+    let gib = bytes / (1024.0 * 1024.0 * 1024.0);
+    if gib >= 1024.0 {
+        format!("{:.1}Ti", gib / 1024.0)
+    } else {
+        format!("{gib:.1}Gi")
+    }
+}
+
+/// Formats the hottest volume (index 0, pre-sorted hottest-first) as `used/capacity`.
+pub fn format_node_disk_summary(volumes: &[NodeDiskVolume]) -> String {
+    let Some(v) = volumes.first() else {
+        return String::new();
+    };
+    if v.capacity_bytes == 0 {
+        return String::new();
+    }
+    format!(
+        "{}/{}",
+        format_kube_storage_bytes(v.used_bytes as f64),
+        format_kube_storage_bytes(v.capacity_bytes as f64)
+    )
+}
+
+/// Replaces only the numerator before `/` when `existing` has a denominator, preserving `allocatable`/`capacity`.
+fn replace_metric_numerator(existing: &str, used: &str) -> String {
+    if let Some((_, denom)) = existing.split_once('/')
+        && !denom.trim().is_empty()
+    {
+        format!("{used}/{denom}")
+    } else {
+        existing.to_owned()
+    }
+}
+
+/// Returns true when a `used/total` metric string has a live numeric numerator (not empty or `"—"`).
+pub fn has_live_metric_usage(raw: &str) -> bool {
+    raw.split_once('/')
+        .map(|(u, _)| {
+            let t = u.trim();
+            !t.is_empty() && t != "—" && t != "-"
+        })
+        .unwrap_or(false)
 }
 
 /// Fetches `Node` rows on demand using Server-Side custom-columns output + `kubectl top nodes`,
@@ -2825,7 +2980,7 @@ pub fn fetch_nodes_into_snapshot(
 /// Parses `kubectl get nodes -o wide --no-headers` Server-Side Table lines into `ClusterResource` items.
 pub fn parse_nodes_wide_table(
     text: &str,
-    prev_metrics: &BTreeMap<String, (String, String)>,
+    prev_metrics: &BTreeMap<String, PrevNodeMetrics>,
 ) -> Vec<ClusterResource> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -2849,7 +3004,7 @@ pub fn parse_nodes_wide_table(
         } else {
             "True"
         };
-        let (cpu, memory) = prev_metrics.get(name).cloned().unwrap_or_default();
+        let prev = prev_metrics.get(name).cloned().unwrap_or_default();
         out.push(ClusterResource {
             kind: "Node".into(),
             name: name.to_owned(),
@@ -2857,8 +3012,11 @@ pub fn parse_nodes_wide_table(
             ready: version.to_owned(),
             age: age.to_owned(),
             detail: internal_ip.to_owned(),
-            cpu,
-            memory,
+            cpu: prev.cpu,
+            memory: prev.memory,
+            disk: prev.disk,
+            disk_volumes: prev.disk_volumes,
+            disk_reason: prev.disk_reason,
             pod_ip: internal_ip.to_owned(),
             host_ip: if roles == "agent" {
                 String::new()
@@ -2879,12 +3037,7 @@ pub fn fetch_nodes_with_options(
     snap: &mut ClusterSnapshot,
     opts: FetchOptions,
 ) {
-    let prev_metrics: BTreeMap<String, (String, String)> = snap
-        .resources
-        .iter()
-        .filter(|r| r.kind == "Node" && (!r.cpu.is_empty() || !r.memory.is_empty()))
-        .map(|r| (r.name.clone(), (r.cpu.clone(), r.memory.clone())))
-        .collect();
+    let prev_metrics = collect_prev_node_metrics(snap);
 
     let req_timeout = if opts.is_background_poll {
         Some(3)
@@ -2972,7 +3125,7 @@ pub fn fetch_nodes_with_options(
                 let kernel = clean_col(cols[4]);
                 let internal_ip = clean_col(cols[5]);
                 let alloc_cpu = parse_kube_cores(cols[6]);
-                let alloc_mem = parse_kube_gi(cols[7]);
+                let alloc_mem_bytes = parse_kube_bytes(cols[7]);
                 let cond_types: Vec<&str> = clean_col(cols[8])
                     .split(',')
                     .filter(|s| !s.is_empty())
@@ -2984,6 +3137,16 @@ pub fn fetch_nodes_with_options(
                 let instance_type = clean_col(cols[10]);
                 let node_group = clean_col(cols[11]);
                 let age = clean_col(cols[12]);
+                let cap_disk_bytes = cols
+                    .get(13)
+                    .map(|c| parse_kube_bytes(c))
+                    .filter(|&b| b > 0.0)
+                    .or_else(|| {
+                        cols.get(14)
+                            .map(|c| parse_kube_bytes(c))
+                            .filter(|&b| b > 0.0)
+                    })
+                    .unwrap_or(0.0);
 
                 let taints_list: Vec<String> = if taints_raw.is_empty() {
                     Vec::new()
@@ -3011,24 +3174,73 @@ pub fn fetch_nodes_with_options(
                 }
                 let status = active_conds.join(", ");
 
-                let (cpu_str, mem_str) = if opts.include_metrics {
-                    let (u_cpu, u_mem) = top_map.get(name).copied().unwrap_or((0.0, 0.0));
+                let prev = prev_metrics.get(name);
+                let (cpu_str, mem_str) = if opts.include_metrics
+                    && let Some(&(u_cpu, u_mem_gi)) = top_map.get(name)
+                {
                     (
                         if alloc_cpu > 0.0 {
                             format!("{u_cpu:.2}/{alloc_cpu:.2}")
                         } else {
                             String::new()
                         },
-                        if alloc_mem > 0.0 {
-                            format!("{u_mem:.1}Gi/{alloc_mem:.1}Gi")
+                        if alloc_mem_bytes > 0.0 {
+                            format!(
+                                "{}/{}",
+                                format_kube_storage_bytes(u_mem_gi * 1024.0 * 1024.0 * 1024.0),
+                                format_kube_storage_bytes(alloc_mem_bytes)
+                            )
                         } else {
                             String::new()
                         },
                     )
-                } else if let Some((p_cpu, p_mem)) = prev_metrics.get(name) {
-                    (p_cpu.clone(), p_mem.clone())
+                } else if let Some(p) = prev {
+                    (
+                        if !p.cpu.is_empty() {
+                            p.cpu.clone()
+                        } else if alloc_cpu > 0.0 {
+                            format!("—/{alloc_cpu:.2}")
+                        } else {
+                            String::new()
+                        },
+                        if !p.memory.is_empty() {
+                            p.memory.clone()
+                        } else if alloc_mem_bytes > 0.0 {
+                            format!("—/{}", format_kube_storage_bytes(alloc_mem_bytes))
+                        } else {
+                            String::new()
+                        },
+                    )
                 } else {
-                    (String::new(), String::new())
+                    (
+                        if alloc_cpu > 0.0 {
+                            format!("—/{alloc_cpu:.2}")
+                        } else {
+                            String::new()
+                        },
+                        if alloc_mem_bytes > 0.0 {
+                            format!("—/{}", format_kube_storage_bytes(alloc_mem_bytes))
+                        } else {
+                            String::new()
+                        },
+                    )
+                };
+                let (disk_str, disk_volumes, disk_reason) = if let Some(p) =
+                    prev.filter(|p| !p.disk.is_empty() || !p.disk_volumes.is_empty())
+                {
+                    (
+                        p.disk.clone(),
+                        p.disk_volumes.clone(),
+                        p.disk_reason.clone(),
+                    )
+                } else if cap_disk_bytes > 0.0 {
+                    (
+                        format!("—/{}", format_kube_storage_bytes(cap_disk_bytes)),
+                        Vec::new(),
+                        String::new(),
+                    )
+                } else {
+                    (String::new(), Vec::new(), String::new())
                 };
 
                 snap.resources.push(ClusterResource {
@@ -3041,6 +3253,9 @@ pub fn fetch_nodes_with_options(
                     containers: taints_list,
                     cpu: cpu_str,
                     memory: mem_str,
+                    disk: disk_str,
+                    disk_volumes,
+                    disk_reason,
                     restarts: taints_cnt,
                     controlled_by_kind: instance_type.to_owned(),
                     controlled_by_name: node_group.to_owned(),
@@ -4739,12 +4954,8 @@ pub fn fetch_category_with_options(
             } else {
                 BTreeMap::new()
             };
-            let prev_node_metrics: BTreeMap<String, (String, String)> = if kind == "Node" {
-                snap.resources
-                    .iter()
-                    .filter(|r| r.kind == "Node" && (!r.cpu.is_empty() || !r.memory.is_empty()))
-                    .map(|r| (r.name.clone(), (r.cpu.clone(), r.memory.clone())))
-                    .collect()
+            let prev_node_metrics = if kind == "Node" {
+                collect_prev_node_metrics(snap)
             } else {
                 BTreeMap::new()
             };
@@ -4834,20 +5045,61 @@ pub fn fetch_category_with_options(
                                     for r in snap.resources.iter_mut().filter(|r| r.kind == "Node")
                                     {
                                         if let Some(&(u_cpu, u_mem)) = top_map.get(&r.name) {
-                                            if let Some((_, a_cpu)) = r.cpu.split_once('/') {
-                                                r.cpu = format!("{u_cpu:.2}/{a_cpu}");
+                                            r.cpu = replace_metric_numerator(
+                                                &r.cpu,
+                                                &format!("{u_cpu:.2}"),
+                                            );
+                                            r.memory = replace_metric_numerator(
+                                                &r.memory,
+                                                &format_kube_storage_bytes(
+                                                    u_mem * 1024.0 * 1024.0 * 1024.0,
+                                                ),
+                                            );
+                                        }
+                                        if let Some(prev) = prev_node_metrics.get(&r.name) {
+                                            if !has_live_metric_usage(&r.cpu)
+                                                && has_live_metric_usage(&prev.cpu)
+                                            {
+                                                r.cpu = prev.cpu.clone();
                                             }
-                                            if let Some((_, a_mem)) = r.memory.split_once('/') {
-                                                r.memory = format!("{u_mem:.1}Gi/{a_mem}");
+                                            if !has_live_metric_usage(&r.memory)
+                                                && has_live_metric_usage(&prev.memory)
+                                            {
+                                                r.memory = prev.memory.clone();
+                                            }
+                                            if !prev.disk_volumes.is_empty()
+                                                || has_live_metric_usage(&prev.disk)
+                                            {
+                                                r.disk = prev.disk.clone();
+                                                r.disk_volumes = prev.disk_volumes.clone();
+                                                r.disk_reason = prev.disk_reason.clone();
+                                            } else if !prev.disk_reason.is_empty() {
+                                                r.disk_reason = prev.disk_reason.clone();
                                             }
                                         }
                                     }
                                 }
                             } else if !prev_node_metrics.is_empty() {
                                 for r in snap.resources.iter_mut().filter(|r| r.kind == "Node") {
-                                    if let Some((p_cpu, p_mem)) = prev_node_metrics.get(&r.name) {
-                                        r.cpu = p_cpu.clone();
-                                        r.memory = p_mem.clone();
+                                    if let Some(prev) = prev_node_metrics.get(&r.name) {
+                                        if has_live_metric_usage(&prev.cpu) || r.cpu.is_empty() {
+                                            r.cpu = prev.cpu.clone();
+                                        }
+                                        if has_live_metric_usage(&prev.memory)
+                                            || r.memory.is_empty()
+                                        {
+                                            r.memory = prev.memory.clone();
+                                        }
+                                        if !prev.disk_volumes.is_empty()
+                                            || has_live_metric_usage(&prev.disk)
+                                            || r.disk.is_empty()
+                                        {
+                                            r.disk = prev.disk.clone();
+                                            r.disk_volumes = prev.disk_volumes.clone();
+                                            r.disk_reason = prev.disk_reason.clone();
+                                        } else if !prev.disk_reason.is_empty() {
+                                            r.disk_reason = prev.disk_reason.clone();
+                                        }
                                     }
                                 }
                             }
@@ -7758,7 +8010,7 @@ fn search_resources_via_raw_pages(
     endpoint: (&str, &str, bool),
     tokens: &[SearchToken],
     prev_pod_metrics: &BTreeMap<(String, String), (String, String)>,
-    prev_node_metrics: &BTreeMap<String, (String, String)>,
+    prev_node_metrics: &BTreeMap<String, PrevNodeMetrics>,
     is_cancelled: &dyn Fn() -> bool,
     outcome: &mut CategorySearchOutcome,
 ) -> bool {
@@ -7788,10 +8040,24 @@ fn search_resources_via_raw_pages(
                                 res.cpu = c.clone();
                                 res.memory = m.clone();
                             } else if res.kind == "Node"
-                                && let Some((c, m)) = prev_node_metrics.get(&res.name)
+                                && let Some(prev) = prev_node_metrics.get(&res.name)
                             {
-                                res.cpu = c.clone();
-                                res.memory = m.clone();
+                                if has_live_metric_usage(&prev.cpu) || res.cpu.is_empty() {
+                                    res.cpu = prev.cpu.clone();
+                                }
+                                if has_live_metric_usage(&prev.memory) || res.memory.is_empty() {
+                                    res.memory = prev.memory.clone();
+                                }
+                                if !prev.disk_volumes.is_empty()
+                                    || has_live_metric_usage(&prev.disk)
+                                    || res.disk.is_empty()
+                                {
+                                    res.disk = prev.disk.clone();
+                                    res.disk_volumes = prev.disk_volumes.clone();
+                                    res.disk_reason = prev.disk_reason.clone();
+                                } else if !prev.disk_reason.is_empty() {
+                                    res.disk_reason = prev.disk_reason.clone();
+                                }
                             }
                             outcome.resources.push(res);
                         } else {
@@ -8220,7 +8486,7 @@ fn table_row_to_resource(
     row: &TableRowWire,
     default_ns: &str,
     prev_pod_metrics: &BTreeMap<(String, String), (String, String)>,
-    prev_node_metrics: &BTreeMap<String, (String, String)>,
+    prev_node_metrics: &BTreeMap<String, PrevNodeMetrics>,
 ) -> Option<ClusterResource> {
     if row.cells.is_empty() {
         return None;
@@ -8283,7 +8549,7 @@ fn table_row_to_resource(
             } else {
                 "True"
             };
-            let (cpu, memory) = prev_node_metrics
+            let prev = prev_node_metrics
                 .get(name.as_ref())
                 .cloned()
                 .unwrap_or_default();
@@ -8294,8 +8560,11 @@ fn table_row_to_resource(
                 ready: version.into_owned(),
                 age: age.into_owned(),
                 detail: internal_ip.clone().into_owned(),
-                cpu,
-                memory,
+                cpu: prev.cpu,
+                memory: prev.memory,
+                disk: prev.disk,
+                disk_volumes: prev.disk_volumes,
+                disk_reason: prev.disk_reason,
                 pod_ip: internal_ip.into_owned(),
                 host_ip: if roles == "agent" {
                     String::new()
@@ -8596,7 +8865,7 @@ fn search_via_watch_cache_table_proxy(
     is_cluster_scoped: bool,
     tokens: &[SearchToken],
     prev_pod_metrics: &BTreeMap<(String, String), (String, String)>,
-    prev_node_metrics: &BTreeMap<String, (String, String)>,
+    prev_node_metrics: &BTreeMap<String, PrevNodeMetrics>,
     is_cancelled: &dyn Fn() -> bool,
     outcome: &mut CategorySearchOutcome,
 ) -> bool {
@@ -9192,12 +9461,8 @@ pub fn search_cluster_category_ground_truth(
         } else {
             BTreeMap::new()
         };
-    let prev_node_metrics_for_proxy: BTreeMap<String, (String, String)> = if category == "Node" {
-        snap.resources
-            .iter()
-            .filter(|r| r.kind == "Node" && (!r.cpu.is_empty() || !r.memory.is_empty()))
-            .map(|r| (r.name.clone(), (r.cpu.clone(), r.memory.clone())))
-            .collect()
+    let prev_node_metrics_for_proxy = if category == "Node" {
+        collect_prev_node_metrics(snap)
     } else {
         BTreeMap::new()
     };
@@ -9307,12 +9572,7 @@ pub fn search_cluster_category_ground_truth(
             }
         }
         "Node" => {
-            let prev_metrics: BTreeMap<String, (String, String)> = snap
-                .resources
-                .iter()
-                .filter(|r| r.kind == "Node" && (!r.cpu.is_empty() || !r.memory.is_empty()))
-                .map(|r| (r.name.clone(), (r.cpu.clone(), r.memory.clone())))
-                .collect();
+            let prev_metrics = collect_prev_node_metrics(snap);
             let mut wide_args = effective_cfg.base_args(false);
             wide_args.extend([
                 "get".into(),
@@ -9765,4 +10025,1109 @@ pub fn search_cluster_category_ground_truth(
     }
 
     outcome
+}
+
+pub const NODE_TOP_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+pub const NODE_DISK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(45);
+pub const NODE_METRICS_BATCH_WALL_BUDGET: std::time::Duration =
+    std::time::Duration::from_millis(3_500);
+pub const MAX_VISIBLE_NODES_PER_BATCH: usize = 24;
+const MIN_NON_BOOT_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+/// Cached per-node kubelet disk (and optional CPU/Memory fallback) sample.
+#[derive(Clone, Debug)]
+pub struct CachedNodeDiskEntry {
+    pub volumes: Vec<NodeDiskVolume>,
+    pub cpu_cores: Option<f64>,
+    pub mem_bytes: Option<f64>,
+    pub error_reason: Option<String>,
+    pub fetched_at: std::time::Instant,
+}
+
+/// Per-context TTL cache for cluster-wide Node CPU/Memory and per-node kubelet filesystem stats.
+#[derive(Default)]
+pub struct ContextNodeMetricsCache {
+    pub top_nodes: BTreeMap<String, (f64, f64)>,
+    pub top_fetched_at: Option<std::time::Instant>,
+    pub top_unavailable: bool,
+    pub disk_by_node: HashMap<String, CachedNodeDiskEntry>,
+    pub nodes_proxy_forbidden: bool,
+}
+
+impl ContextNodeMetricsCache {
+    pub fn is_top_fresh(&self, now: std::time::Instant) -> bool {
+        self.top_fetched_at
+            .is_some_and(|t| now.saturating_duration_since(t) < NODE_TOP_CACHE_TTL)
+    }
+
+    pub fn is_node_disk_fresh(&self, node: &str, now: std::time::Instant) -> bool {
+        self.disk_by_node
+            .get(node)
+            .is_some_and(|e| now.saturating_duration_since(e.fetched_at) < NODE_DISK_CACHE_TTL)
+    }
+}
+
+/// Incremental Node metric patch pushed to the WebView via `{ op: "node-metrics", ... }`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeMetricPatch {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_used: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_used: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_volumes: Option<Vec<NodeDiskVolume>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_reason: Option<String>,
+}
+
+/// Result of parsing `/api/v1/nodes/{name}/proxy/stats/summary`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KubeletSummaryStats {
+    pub cpu_cores: Option<f64>,
+    pub mem_bytes: Option<f64>,
+    pub disk_volumes: Vec<NodeDiskVolume>,
+}
+
+/// Sorts discovered node volumes hottest-first (highest utilization ratio descending),
+/// breaking ties by capacity descending then name ascending.
+pub fn sort_node_disk_volumes(volumes: &mut [NodeDiskVolume]) {
+    volumes.sort_by(|a, b| {
+        let pct_a = if a.capacity_bytes > 0 {
+            a.used_bytes as f64 / a.capacity_bytes as f64
+        } else {
+            -1.0
+        };
+        let pct_b = if b.capacity_bytes > 0 {
+            b.used_bytes as f64 / b.capacity_bytes as f64
+        } else {
+            -1.0
+        };
+        pct_b
+            .partial_cmp(&pct_a)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.capacity_bytes.cmp(&a.capacity_bytes))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// Returns `true` when `device` identifies a real local storage volume rather than a virtual,
+/// pseudo, tmpfs, loop, or network filesystem.
+pub fn is_real_local_disk_device(device: &str) -> bool {
+    let dev = device.trim();
+    if dev.is_empty() {
+        return false;
+    }
+    let lower = dev.to_ascii_lowercase();
+    const EXCLUDED_EXACT: &[&str] = &[
+        "tmpfs",
+        "devtmpfs",
+        "ramfs",
+        "rootfs",
+        "overlay",
+        "squashfs",
+        "proc",
+        "sysfs",
+        "efivarfs",
+        "hugetlbfs",
+        "mqueue",
+        "tracefs",
+        "debugfs",
+        "securityfs",
+        "fusectl",
+        "configfs",
+        "autofs",
+        "rpc_pipefs",
+        "shm",
+        "none",
+        "udev",
+        "cgroup",
+        "cgroup2",
+        "nsfs",
+        "pstore",
+        "binfmt_misc",
+        "bpf",
+        "sunrpc",
+        "nfsd",
+        "lxcfs",
+        "fuse.lxcfs",
+    ];
+    if EXCLUDED_EXACT.contains(&lower.as_str()) {
+        return false;
+    }
+    const EXCLUDED_PREFIXES: &[&str] = &[
+        "/run",
+        "/sys",
+        "/proc",
+        "/dev/shm",
+        "/dev/loop",
+        "/dev/ram",
+        "/dev/zram",
+        "cgroup",
+        "tmpfs",
+        "overlay",
+        "squashfs",
+        "fuse.",
+        "//",
+    ];
+    if EXCLUDED_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return false;
+    }
+    // Exclude NFS-style remote exports (`host:/export`) while allowing Windows drive roots (`C:\`, `C:/`, `C:`).
+    let is_windows_drive = dev.len() >= 2
+        && dev.as_bytes()[0].is_ascii_alphabetic()
+        && dev.as_bytes()[1] == b':'
+        && (dev.len() == 2 || dev.as_bytes()[2] == b'/' || dev.as_bytes()[2] == b'\\');
+    if !is_windows_drive && dev.contains(":/") {
+        return false;
+    }
+    true
+}
+
+#[derive(Deserialize)]
+struct RawNodeMetricsList {
+    #[serde(default)]
+    items: Vec<RawNodeMetricsItem>,
+}
+
+#[derive(Deserialize)]
+struct RawNodeMetricsItem {
+    #[serde(default)]
+    metadata: RawNodeMetricsMeta,
+    #[serde(default)]
+    usage: RawNodeMetricsUsage,
+}
+
+#[derive(Deserialize, Default)]
+struct RawNodeMetricsMeta {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize, Default)]
+struct RawNodeMetricsUsage {
+    #[serde(default)]
+    cpu: String,
+    #[serde(default)]
+    memory: String,
+}
+
+/// Parses raw or gzipped `/apis/metrics.k8s.io/v1beta1/nodes` JSON into `node_name -> (cpu_cores, mem_bytes)`.
+pub fn parse_node_metrics_list_bytes(
+    raw_bytes: &[u8],
+) -> Result<BTreeMap<String, (f64, f64)>, String> {
+    let parsed: RawNodeMetricsList = if raw_bytes.starts_with(&[0x1f, 0x8b]) {
+        let gz = flate2::read::GzDecoder::new(raw_bytes).take(96 * 1024 * 1024);
+        let reader = BufReader::with_capacity(64 * 1024, gz);
+        serde_json::from_reader(reader).map_err(|e| e.to_string())?
+    } else {
+        serde_json::from_slice(raw_bytes).map_err(|e| e.to_string())?
+    };
+    let mut out = BTreeMap::new();
+    for item in parsed.items {
+        if item.metadata.name.is_empty() {
+            continue;
+        }
+        let cpu_cores = parse_kube_cores(&item.usage.cpu);
+        let mem_bytes = parse_kube_bytes(&item.usage.memory);
+        out.insert(item.metadata.name, (cpu_cores, mem_bytes));
+    }
+    Ok(out)
+}
+
+/// Parses a single Prometheus text-exposition label block (`k="v",...`) looking for
+/// root host cgroup (`id="/"`, `pod=""`, `container=""`) and returning its `device` label.
+fn extract_cadvisor_root_device(labels_str: &str) -> Option<String> {
+    let bytes = labels_str.as_bytes();
+    let mut i = 0;
+    let mut saw_root_id = false;
+    let mut device: Option<String> = None;
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+            i += 1;
+        }
+        let key = labels_str[key_start..i].trim();
+        if i >= bytes.len() || bytes[i] != b'=' {
+            break;
+        }
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            break;
+        }
+        i += 1; // skip opening '"'
+        let mut val = String::new();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => {
+                    i += 1;
+                    match bytes[i] {
+                        b'n' => val.push('\n'),
+                        b't' => val.push('\t'),
+                        b'r' => val.push('\r'),
+                        other => val.push(other as char),
+                    }
+                    i += 1;
+                }
+                b'"' => {
+                    i += 1;
+                    break;
+                }
+                b => {
+                    val.push(b as char);
+                    i += 1;
+                }
+            }
+        }
+        match key {
+            "id" => {
+                if val == "/" {
+                    saw_root_id = true;
+                } else {
+                    return None;
+                }
+            }
+            "pod" | "container" => {
+                if !val.is_empty() {
+                    return None;
+                }
+            }
+            "device" => {
+                device = Some(val);
+            }
+            _ => {}
+        }
+    }
+
+    if saw_root_id { device } else { None }
+}
+
+/// Streaming-parses raw or gzipped kubelet `/metrics/cadvisor` Prometheus text output
+/// to discover all real local block filesystems on the host (`id="/"`), sorted hottest-first.
+pub fn parse_cadvisor_host_disks_bytes(raw_bytes: &[u8]) -> Result<Vec<NodeDiskVolume>, String> {
+    use std::io::BufRead as _;
+
+    #[derive(Default)]
+    struct DevAccum {
+        limit: u64,
+        used: u64,
+        inodes_total: Option<u64>,
+        inodes_free: Option<u64>,
+    }
+
+    let mut by_device: BTreeMap<String, DevAccum> = BTreeMap::new();
+    let mut process_line = |line: &str| {
+        let kind = if line.starts_with("container_fs_limit_bytes{") {
+            0u8
+        } else if line.starts_with("container_fs_usage_bytes{") {
+            1u8
+        } else if line.starts_with("container_fs_inodes_total{") {
+            2u8
+        } else if line.starts_with("container_fs_inodes_free{") {
+            3u8
+        } else {
+            return;
+        };
+        if !line.contains("id=\"/\"") {
+            return;
+        }
+        let Some(open) = line.find('{') else {
+            return;
+        };
+        // Find closing `}` outside quotes.
+        let rest = &line[open + 1..];
+        let mut close_rel = None;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for (idx, b) in rest.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                b'\\' if in_quotes => escaped = true,
+                b'"' => in_quotes = !in_quotes,
+                b'}' if !in_quotes => {
+                    close_rel = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(close_rel) = close_rel else {
+            return;
+        };
+        let labels = &rest[..close_rel];
+        let Some(device) = extract_cadvisor_root_device(labels) else {
+            return;
+        };
+        if !is_real_local_disk_device(&device) {
+            return;
+        }
+        let val_str = rest[close_rel + 1..]
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        let Ok(val_f) = val_str.parse::<f64>() else {
+            return;
+        };
+        if !val_f.is_finite() || val_f < 0.0 {
+            return;
+        }
+        let val = val_f.round() as u64;
+        let acc = by_device.entry(device).or_default();
+        match kind {
+            0 => acc.limit = acc.limit.max(val),
+            1 => acc.used = acc.used.max(val),
+            2 => acc.inodes_total = Some(acc.inodes_total.unwrap_or(0).max(val)),
+            3 => acc.inodes_free = Some(acc.inodes_free.unwrap_or(0).max(val)),
+            _ => {}
+        }
+    };
+
+    let mut line_buf = String::new();
+    if raw_bytes.starts_with(&[0x1f, 0x8b]) {
+        let gz = flate2::read::GzDecoder::new(raw_bytes).take(64 * 1024 * 1024);
+        let mut reader = BufReader::with_capacity(64 * 1024, gz);
+        loop {
+            line_buf.clear();
+            match reader.read_line(&mut line_buf) {
+                Ok(0) => break,
+                Ok(_) => process_line(&line_buf),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    } else {
+        let mut reader = BufReader::new(raw_bytes);
+        loop {
+            line_buf.clear();
+            match reader.read_line(&mut line_buf) {
+                Ok(0) => break,
+                Ok(_) => process_line(&line_buf),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+
+    let mut volumes: Vec<NodeDiskVolume> = by_device
+        .into_iter()
+        .filter(|(_, acc)| acc.limit > 0)
+        .map(|(name, acc)| {
+            let (inodes_used, inodes_total) = match (acc.inodes_total, acc.inodes_free) {
+                (Some(tot), Some(free)) if tot > 0 => (Some(tot.saturating_sub(free)), Some(tot)),
+                _ => (None, None),
+            };
+            NodeDiskVolume {
+                name,
+                used_bytes: acc.used,
+                capacity_bytes: acc.limit,
+                available_bytes: Some(acc.limit.saturating_sub(acc.used)),
+                inodes_used,
+                inodes_total,
+            }
+        })
+        .collect();
+
+    // Filter out tiny boot / EFI partitions (< 2 GiB) whenever at least one normal volume >= 2 GiB exists.
+    if volumes
+        .iter()
+        .any(|v| v.capacity_bytes >= MIN_NON_BOOT_DISK_BYTES)
+    {
+        volumes.retain(|v| v.capacity_bytes >= MIN_NON_BOOT_DISK_BYTES);
+    }
+
+    sort_node_disk_volumes(&mut volumes);
+    Ok(volumes)
+}
+
+#[derive(Deserialize)]
+struct RawStatsSummaryDoc {
+    #[serde(default)]
+    node: Option<RawStatsSummaryNode>,
+}
+
+#[derive(Deserialize)]
+struct RawStatsSummaryNode {
+    #[serde(default)]
+    cpu: Option<RawStatsSummaryCpu>,
+    #[serde(default)]
+    memory: Option<RawStatsSummaryMemory>,
+    #[serde(default)]
+    fs: Option<RawStatsSummaryFs>,
+    #[serde(default)]
+    runtime: Option<RawStatsSummaryRuntime>,
+}
+
+#[derive(Deserialize)]
+struct RawStatsSummaryCpu {
+    #[serde(default, rename = "usageNanoCores")]
+    usage_nano_cores: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RawStatsSummaryMemory {
+    #[serde(default, rename = "workingSetBytes")]
+    working_set_bytes: Option<u64>,
+    #[serde(default, rename = "usageBytes")]
+    usage_bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RawStatsSummaryRuntime {
+    #[serde(default, rename = "imageFs")]
+    image_fs: Option<RawStatsSummaryFs>,
+    #[serde(default, rename = "containerFs")]
+    container_fs: Option<RawStatsSummaryFs>,
+}
+
+#[derive(Deserialize)]
+struct RawStatsSummaryFs {
+    #[serde(default, rename = "availableBytes")]
+    available_bytes: Option<u64>,
+    #[serde(default, rename = "capacityBytes")]
+    capacity_bytes: Option<u64>,
+    #[serde(default, rename = "usedBytes")]
+    used_bytes: Option<u64>,
+    #[serde(default)]
+    inodes: Option<u64>,
+    #[serde(default, rename = "inodesUsed")]
+    inodes_used: Option<u64>,
+    #[serde(default, rename = "inodesFree")]
+    inodes_free: Option<u64>,
+}
+
+/// Parses raw or gzipped kubelet `/stats/summary` JSON into CPU/Memory fallback stats and
+/// deduplicated filesystem volumes (`nodefs`, `imagefs`, `containerfs`), sorted hottest-first.
+pub fn parse_kubelet_stats_summary_bytes(raw_bytes: &[u8]) -> Result<KubeletSummaryStats, String> {
+    let doc: RawStatsSummaryDoc = if raw_bytes.starts_with(&[0x1f, 0x8b]) {
+        let gz = flate2::read::GzDecoder::new(raw_bytes).take(32 * 1024 * 1024);
+        let reader = BufReader::with_capacity(32 * 1024, gz);
+        serde_json::from_reader(reader).map_err(|e| e.to_string())?
+    } else {
+        serde_json::from_slice(raw_bytes).map_err(|e| e.to_string())?
+    };
+    let Some(node) = doc.node else {
+        return Ok(KubeletSummaryStats::default());
+    };
+    let cpu_cores = node
+        .cpu
+        .and_then(|c| c.usage_nano_cores)
+        .map(|n| n as f64 / 1_000_000_000.0);
+    let mem_bytes = node
+        .memory
+        .and_then(|m| m.working_set_bytes.or(m.usage_bytes))
+        .map(|b| b as f64);
+
+    let (image_fs, container_fs) = match node.runtime {
+        Some(rt) => (rt.image_fs, rt.container_fs),
+        None => (None, None),
+    };
+
+    let candidates: [(&str, Option<RawStatsSummaryFs>); 3] = [
+        ("nodefs", node.fs),
+        ("imagefs", image_fs),
+        ("containerfs", container_fs),
+    ];
+
+    let mut volumes: Vec<NodeDiskVolume> = Vec::new();
+    for (label, maybe_fs) in candidates {
+        let Some(fs) = maybe_fs else {
+            continue;
+        };
+        let cap = fs.capacity_bytes.unwrap_or(0);
+        if cap == 0 {
+            continue;
+        }
+        let used = fs
+            .used_bytes
+            .unwrap_or_else(|| cap.saturating_sub(fs.available_bytes.unwrap_or(0)));
+        let inodes_total = fs.inodes.filter(|&t| t > 0);
+        let inodes_used = fs
+            .inodes_used
+            .or_else(|| match (inodes_total, fs.inodes_free) {
+                (Some(tot), Some(free)) => Some(tot.saturating_sub(free)),
+                _ => None,
+            });
+        // Skip duplicate references to the same underlying filesystem (e.g. single-disk node where imagefs == nodefs).
+        let is_duplicate = volumes.iter().any(|existing| {
+            if existing.capacity_bytes != cap {
+                return false;
+            }
+            if let (Some(et), Some(nt)) = (existing.inodes_total, inodes_total)
+                && et == nt
+            {
+                return true;
+            }
+            if let (Some(ea), Some(na)) = (existing.available_bytes, fs.available_bytes) {
+                let diff = ea.abs_diff(na);
+                return diff <= (cap / 100).max(16 * 1024 * 1024);
+            }
+            true
+        });
+        if is_duplicate {
+            continue;
+        }
+        volumes.push(NodeDiskVolume {
+            name: label.to_owned(),
+            used_bytes: used,
+            capacity_bytes: cap,
+            available_bytes: fs.available_bytes,
+            inodes_used,
+            inodes_total,
+        });
+    }
+
+    sort_node_disk_volumes(&mut volumes);
+    Ok(KubeletSummaryStats {
+        cpu_cores,
+        mem_bytes,
+        disk_volumes: volumes,
+    })
+}
+
+enum ProxyRawFetch {
+    Ok(Vec<u8>),
+    Forbidden,
+    NotFound,
+    HttpError(u16),
+    TransportError,
+}
+
+fn proxy_fetch_raw_bytes(
+    watches: &mut WatchManager,
+    port: u16,
+    uri: &str,
+    accept: &str,
+    timeout_ms: u32,
+) -> ProxyRawFetch {
+    let url = format!("http://127.0.0.1:{port}{uri}");
+    let mut req = HttpRequest::get(&url).header("Accept-Encoding", "gzip");
+    if !accept.is_empty() {
+        req = req.header("Accept", accept);
+    }
+    req.timeout_ms = Some(timeout_ms);
+    match host::fetch(&req) {
+        Ok(resp) if resp.status == 200 => ProxyRawFetch::Ok(resp.body),
+        Ok(resp) if resp.status == 401 || resp.status == 403 => ProxyRawFetch::Forbidden,
+        Ok(resp) if resp.status == 404 || resp.status == 503 => ProxyRawFetch::NotFound,
+        Ok(resp) => ProxyRawFetch::HttpError(resp.status),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("connect") || msg.contains("refused") || msg.contains("closed") {
+                watches.stop_proxy();
+            }
+            ProxyRawFetch::TransportError
+        }
+    }
+}
+
+/// Applies any cached CPU/Memory/Disk metrics to a single `Node` `ClusterResource`.
+pub fn apply_cached_metrics_to_node_resource(
+    res: &mut ClusterResource,
+    cache: &ContextNodeMetricsCache,
+) {
+    if res.kind != "Node" {
+        return;
+    }
+    if let Some(&(u_cpu, u_mem_bytes)) = cache.top_nodes.get(&res.name) {
+        res.cpu = replace_metric_numerator(&res.cpu, &format!("{u_cpu:.2}"));
+        res.memory = replace_metric_numerator(&res.memory, &format_kube_storage_bytes(u_mem_bytes));
+    }
+    if let Some(entry) = cache.disk_by_node.get(&res.name) {
+        if !has_live_metric_usage(&res.cpu)
+            && let Some(u_cpu) = entry.cpu_cores
+        {
+            res.cpu = replace_metric_numerator(&res.cpu, &format!("{u_cpu:.2}"));
+        }
+        if !has_live_metric_usage(&res.memory)
+            && let Some(u_mem) = entry.mem_bytes
+        {
+            res.memory = replace_metric_numerator(&res.memory, &format_kube_storage_bytes(u_mem));
+        }
+        if !entry.volumes.is_empty() {
+            res.disk = format_node_disk_summary(&entry.volumes);
+            res.disk_volumes = entry.volumes.clone();
+            res.disk_reason.clear();
+        } else if let Some(ref reason) = entry.error_reason {
+            res.disk_volumes.clear();
+            res.disk_reason = reason.clone();
+        }
+    } else if cache.nodes_proxy_forbidden {
+        res.disk_reason = "Access denied (nodes/proxy RBAC required)".into();
+    }
+}
+
+/// Hydrates all loaded `Node` rows in `snap` from the per-context `NodeMetricsCache` (0 network calls).
+pub fn hydrate_snapshot_node_metrics(snap: &mut ClusterSnapshot, cache: &ContextNodeMetricsCache) {
+    for r in snap.resources.iter_mut().filter(|r| r.kind == "Node") {
+        apply_cached_metrics_to_node_resource(r, cache);
+    }
+}
+
+fn build_node_metric_patch(
+    name: &str,
+    snap_node: Option<&ClusterResource>,
+    cache: &ContextNodeMetricsCache,
+) -> NodeMetricPatch {
+    let mut patch = NodeMetricPatch {
+        name: name.to_owned(),
+        ..Default::default()
+    };
+    if let Some(r) = snap_node {
+        if !r.cpu.is_empty() {
+            patch.cpu = Some(r.cpu.clone());
+        }
+        if !r.memory.is_empty() {
+            patch.memory = Some(r.memory.clone());
+        }
+        if !r.disk.is_empty() {
+            patch.disk = Some(r.disk.clone());
+        }
+        if !r.disk_volumes.is_empty() {
+            patch.disk_volumes = Some(r.disk_volumes.clone());
+        }
+        if !r.disk_reason.is_empty() {
+            patch.disk_reason = Some(r.disk_reason.clone());
+        }
+    }
+    if let Some(&(u_cpu, u_mem_bytes)) = cache.top_nodes.get(name) {
+        patch.cpu_used = Some(format!("{u_cpu:.2}"));
+        patch.mem_used = Some(format_kube_storage_bytes(u_mem_bytes));
+    }
+    if let Some(entry) = cache.disk_by_node.get(name) {
+        if patch.cpu_used.is_none()
+            && let Some(u_cpu) = entry.cpu_cores
+        {
+            patch.cpu_used = Some(format!("{u_cpu:.2}"));
+        }
+        if patch.mem_used.is_none()
+            && let Some(u_mem) = entry.mem_bytes
+        {
+            patch.mem_used = Some(format_kube_storage_bytes(u_mem));
+        }
+        if !entry.volumes.is_empty() {
+            patch.disk = Some(format_node_disk_summary(&entry.volumes));
+            patch.disk_volumes = Some(entry.volumes.clone());
+            patch.disk_reason = Some(String::new());
+        } else if let Some(ref reason) = entry.error_reason {
+            patch.disk_volumes = Some(Vec::new());
+            patch.disk_reason = Some(reason.clone());
+        }
+    } else if cache.nodes_proxy_forbidden {
+        patch.disk_reason = Some("Access denied (nodes/proxy RBAC required)".into());
+    }
+    patch
+}
+
+fn fetch_single_node_disk_via_proxy(
+    watches: &mut WatchManager,
+    port: u16,
+    node_name: &str,
+    need_cpu_mem_fallback: bool,
+    now: std::time::Instant,
+) -> Result<CachedNodeDiskEntry, ()> {
+    let enc = url_encode_component(node_name);
+    let cadvisor_uri = format!("/api/v1/nodes/{enc}/proxy/metrics/cadvisor");
+    let mut volumes: Vec<NodeDiskVolume> = Vec::new();
+    let mut cpu_cores: Option<f64> = None;
+    let mut mem_bytes: Option<f64> = None;
+    let mut error_reason: Option<String> = None;
+
+    match proxy_fetch_raw_bytes(watches, port, &cadvisor_uri, "text/plain", 2_500) {
+        ProxyRawFetch::Ok(bytes) => {
+            if let Ok(parsed) = parse_cadvisor_host_disks_bytes(&bytes) {
+                volumes = parsed;
+            }
+        }
+        ProxyRawFetch::Forbidden => return Err(()),
+        ProxyRawFetch::NotFound => {}
+        ProxyRawFetch::HttpError(code) => {
+            error_reason = Some(format!("Kubelet metrics unavailable (HTTP {code})"));
+        }
+        ProxyRawFetch::TransportError => {
+            error_reason = Some("Kubelet metrics request failed or timed out".into());
+        }
+    }
+
+    if volumes.is_empty() || need_cpu_mem_fallback {
+        let stats_uri = format!("/api/v1/nodes/{enc}/proxy/stats/summary");
+        match proxy_fetch_raw_bytes(watches, port, &stats_uri, "application/json", 2_500) {
+            ProxyRawFetch::Ok(bytes) => {
+                if let Ok(summary) = parse_kubelet_stats_summary_bytes(&bytes) {
+                    if volumes.is_empty() && !summary.disk_volumes.is_empty() {
+                        volumes = summary.disk_volumes;
+                        error_reason = None;
+                    }
+                    cpu_cores = summary.cpu_cores;
+                    mem_bytes = summary.mem_bytes;
+                }
+            }
+            ProxyRawFetch::Forbidden => return Err(()),
+            ProxyRawFetch::NotFound => {
+                if volumes.is_empty() && error_reason.is_none() {
+                    error_reason = Some("Kubelet filesystem stats not exposed on this node".into());
+                }
+            }
+            ProxyRawFetch::HttpError(code) => {
+                if volumes.is_empty() {
+                    error_reason = Some(format!("Kubelet stats unavailable (HTTP {code})"));
+                }
+            }
+            ProxyRawFetch::TransportError => {
+                if volumes.is_empty() {
+                    error_reason = Some("Kubelet stats request failed or timed out".into());
+                }
+            }
+        }
+    }
+
+    if volumes.is_empty() && error_reason.is_none() {
+        error_reason = Some("No local storage volumes reported by kubelet".into());
+    }
+
+    Ok(CachedNodeDiskEntry {
+        volumes,
+        cpu_cores,
+        mem_bytes,
+        error_reason,
+        fetched_at: now,
+    })
+}
+
+/// Fetches cluster-wide Node CPU/Memory (`metrics.k8s.io/v1beta1/nodes`, gzipped) and on-demand
+/// visible-row multi-volume Disk metrics (cAdvisor → `stats/summary` fallback) via an ephemeral
+/// `kubectl proxy` tunnel that is always stopped before returning.
+/// `on_progress` receives `(patches, top_unavailable, nodes_proxy_forbidden, has_more, done)`.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_node_metrics_batch(
+    project: &Project,
+    watches: &mut WatchManager,
+    cfg: &KubeConfigState,
+    cache: &mut ContextNodeMetricsCache,
+    snap: &mut ClusterSnapshot,
+    requested_nodes: &[String],
+    include_cluster_top: bool,
+    force: bool,
+    is_cancelled: &dyn Fn() -> bool,
+    on_progress: &mut dyn FnMut(Vec<NodeMetricPatch>, bool, bool, bool, bool),
+) {
+    let now = std::time::Instant::now();
+    if force {
+        cache.top_fetched_at = None;
+        cache.nodes_proxy_forbidden = false;
+        cache.disk_by_node.clear();
+    }
+
+    let mut deduped_nodes: Vec<String> = Vec::new();
+    for n in requested_nodes {
+        let trimmed = n.trim();
+        if !trimmed.is_empty() && !deduped_nodes.iter().any(|x| x == trimmed) {
+            deduped_nodes.push(trimmed.to_owned());
+            if deduped_nodes.len() >= MAX_VISIBLE_NODES_PER_BATCH {
+                break;
+            }
+        }
+    }
+
+    let need_top = include_cluster_top && (force || !cache.is_top_fresh(now));
+    let pending_disk_nodes: Vec<String> = if cache.nodes_proxy_forbidden {
+        Vec::new()
+    } else {
+        deduped_nodes
+            .iter()
+            .filter(|n| force || !cache.is_node_disk_fresh(n, now))
+            .cloned()
+            .collect()
+    };
+
+    // Fast path: everything requested is already fresh in cache — hydrate and emit immediately.
+    if !need_top && pending_disk_nodes.is_empty() {
+        hydrate_snapshot_node_metrics(snap, cache);
+        let mut patches: Vec<NodeMetricPatch> = Vec::new();
+        let mut emitted: BTreeSet<String> = BTreeSet::new();
+        for r in snap.resources.iter().filter(|r| r.kind == "Node") {
+            patches.push(build_node_metric_patch(&r.name, Some(r), cache));
+            emitted.insert(r.name.clone());
+        }
+        for n in &deduped_nodes {
+            if emitted.insert(n.clone()) {
+                patches.push(build_node_metric_patch(n, None, cache));
+            }
+        }
+        on_progress(
+            patches,
+            cache.top_unavailable,
+            cache.nodes_proxy_forbidden,
+            false,
+            true,
+        );
+        return;
+    }
+
+    let proxy_port = watches.ensure_api_proxy(project, cfg);
+
+    // Step 1: Cluster-wide CPU & Memory from `/apis/metrics.k8s.io/v1beta1/nodes` (gzipped).
+    if need_top && !is_cancelled() {
+        let mut fetched_top = false;
+        if let Some(port) = proxy_port {
+            match proxy_fetch_raw_bytes(
+                watches,
+                port,
+                "/apis/metrics.k8s.io/v1beta1/nodes",
+                "application/json",
+                6_000,
+            ) {
+                ProxyRawFetch::Ok(bytes) => {
+                    if let Ok(map) = parse_node_metrics_list_bytes(&bytes) {
+                        cache.top_nodes = map;
+                        cache.top_fetched_at = Some(std::time::Instant::now());
+                        cache.top_unavailable = false;
+                        fetched_top = true;
+                    }
+                }
+                ProxyRawFetch::NotFound | ProxyRawFetch::Forbidden => {
+                    cache.top_unavailable = true;
+                    cache.top_fetched_at = Some(std::time::Instant::now());
+                    fetched_top = true;
+                }
+                ProxyRawFetch::HttpError(_) | ProxyRawFetch::TransportError => {}
+            }
+        }
+        if !fetched_top && !is_cancelled() {
+            let mut top_args = cfg.base_args(false);
+            top_args.extend(["top".into(), "nodes".into(), "--no-headers".into()]);
+            if let Ok(top_out) = run_kubectl_timed(project, &top_args, None, Some(5)) {
+                if top_out.status == Some(0) {
+                    let mut map = BTreeMap::new();
+                    for line in top_out.stdout.lines() {
+                        let cols: Vec<&str> = line.split_whitespace().collect();
+                        if cols.len() >= 4 {
+                            map.insert(
+                                cols[0].to_owned(),
+                                (parse_kube_cores(cols[1]), parse_kube_bytes(cols[3])),
+                            );
+                        }
+                    }
+                    cache.top_nodes = map;
+                    cache.top_fetched_at = Some(std::time::Instant::now());
+                    cache.top_unavailable = false;
+                } else {
+                    cache.top_unavailable = true;
+                    cache.top_fetched_at = Some(std::time::Instant::now());
+                }
+            }
+        }
+
+        hydrate_snapshot_node_metrics(snap, cache);
+        let mut top_patches: Vec<NodeMetricPatch> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for r in snap.resources.iter().filter(|r| r.kind == "Node") {
+            top_patches.push(build_node_metric_patch(&r.name, Some(r), cache));
+            seen.insert(r.name.clone());
+        }
+        for n in &deduped_nodes {
+            if seen.insert(n.clone()) {
+                top_patches.push(build_node_metric_patch(n, None, cache));
+            }
+        }
+        let has_pending_disk = !pending_disk_nodes.is_empty() && !cache.nodes_proxy_forbidden;
+        if !top_patches.is_empty() || cache.top_unavailable || !has_pending_disk {
+            on_progress(
+                top_patches,
+                cache.top_unavailable,
+                cache.nodes_proxy_forbidden,
+                false,
+                !has_pending_disk,
+            );
+            if !has_pending_disk {
+                watches.stop_proxy();
+                return;
+            }
+        }
+    }
+
+    // Step 2: Visible-node multi-volume Disk metrics (cAdvisor -> stats/summary fallback).
+    let mut has_more = false;
+    let mut batch_patches: Vec<NodeMetricPatch> = Vec::new();
+
+    if !pending_disk_nodes.is_empty() && !cache.nodes_proxy_forbidden && !is_cancelled() {
+        let mut port = proxy_port.or_else(|| watches.ensure_api_proxy(project, cfg));
+        if port.is_some() {
+            let disk_started = std::time::Instant::now();
+            for (idx, node_name) in pending_disk_nodes.iter().enumerate() {
+                if is_cancelled() {
+                    break;
+                }
+                if idx > 0 && disk_started.elapsed() >= NODE_METRICS_BATCH_WALL_BUDGET {
+                    has_more = true;
+                    break;
+                }
+                if watches.api_proxy.is_none() {
+                    port = watches.ensure_api_proxy(project, cfg);
+                }
+                let Some(active_port) = port else {
+                    break;
+                };
+                let sample_now = std::time::Instant::now();
+                match fetch_single_node_disk_via_proxy(
+                    watches,
+                    active_port,
+                    node_name,
+                    cache.top_unavailable,
+                    sample_now,
+                ) {
+                    Ok(entry) => {
+                        cache.disk_by_node.insert(node_name.clone(), entry);
+                        if let Some(r) = snap
+                            .resources
+                            .iter_mut()
+                            .find(|r| r.kind == "Node" && r.name == *node_name)
+                        {
+                            apply_cached_metrics_to_node_resource(r, cache);
+                        }
+                        let snap_node = snap
+                            .resources
+                            .iter()
+                            .find(|r| r.kind == "Node" && r.name == *node_name);
+                        batch_patches.push(build_node_metric_patch(node_name, snap_node, cache));
+                        if batch_patches.len() >= 4 && idx + 1 < pending_disk_nodes.len() {
+                            let to_send = std::mem::take(&mut batch_patches);
+                            on_progress(
+                                to_send,
+                                cache.top_unavailable,
+                                cache.nodes_proxy_forbidden,
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                    Err(()) => {
+                        cache.nodes_proxy_forbidden = true;
+                        for rem_name in &pending_disk_nodes[idx..] {
+                            if let Some(r) = snap
+                                .resources
+                                .iter_mut()
+                                .find(|r| r.kind == "Node" && r.name == *rem_name)
+                            {
+                                apply_cached_metrics_to_node_resource(r, cache);
+                            }
+                            let snap_node = snap
+                                .resources
+                                .iter()
+                                .find(|r| r.kind == "Node" && r.name == *rem_name);
+                            batch_patches.push(build_node_metric_patch(rem_name, snap_node, cache));
+                        }
+                        has_more = false;
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Proxy unavailable — report cleanly so rows do not remain stuck in "loading".
+            for node_name in &pending_disk_nodes {
+                let entry = CachedNodeDiskEntry {
+                    volumes: Vec::new(),
+                    cpu_cores: None,
+                    mem_bytes: None,
+                    error_reason: Some("kubectl proxy unavailable for kubelet metrics".into()),
+                    fetched_at: std::time::Instant::now(),
+                };
+                cache.disk_by_node.insert(node_name.clone(), entry);
+                if let Some(r) = snap
+                    .resources
+                    .iter_mut()
+                    .find(|r| r.kind == "Node" && r.name == *node_name)
+                {
+                    apply_cached_metrics_to_node_resource(r, cache);
+                }
+                let snap_node = snap
+                    .resources
+                    .iter()
+                    .find(|r| r.kind == "Node" && r.name == *node_name);
+                batch_patches.push(build_node_metric_patch(node_name, snap_node, cache));
+            }
+        }
+    }
+
+    // Always tear down the ephemeral `kubectl proxy` child so it never lingers with stale PIM/OIDC tokens.
+    watches.stop_proxy();
+
+    on_progress(
+        batch_patches,
+        cache.top_unavailable,
+        cache.nodes_proxy_forbidden,
+        has_more,
+        true,
+    );
+}
+
+/// Fetches (or reuses cached) live filesystem volumes for a single Node when opening the Node Details Drawer.
+pub fn fetch_single_node_disk_for_drawer(
+    project: &Project,
+    watches: &mut WatchManager,
+    cfg: &KubeConfigState,
+    cache: &mut ContextNodeMetricsCache,
+    snap: Option<&mut ClusterSnapshot>,
+    node_name: &str,
+) -> (Vec<NodeDiskVolume>, String) {
+    let now = std::time::Instant::now();
+    if cache.nodes_proxy_forbidden {
+        return (
+            Vec::new(),
+            "Access denied (nodes/proxy RBAC required)".into(),
+        );
+    }
+    if cache.is_node_disk_fresh(node_name, now)
+        && let Some(entry) = cache.disk_by_node.get(node_name)
+    {
+        return (
+            entry.volumes.clone(),
+            entry.error_reason.clone().unwrap_or_default(),
+        );
+    }
+    if let Some(port) = watches.ensure_api_proxy(project, cfg) {
+        let res =
+            fetch_single_node_disk_via_proxy(watches, port, node_name, cache.top_unavailable, now);
+        watches.stop_proxy();
+        match res {
+            Ok(entry) => {
+                let vols = entry.volumes.clone();
+                let reason = entry.error_reason.clone().unwrap_or_default();
+                cache.disk_by_node.insert(node_name.to_owned(), entry);
+                if let Some(snap) = snap
+                    && let Some(r) = snap
+                        .resources
+                        .iter_mut()
+                        .find(|r| r.kind == "Node" && r.name == node_name)
+                {
+                    apply_cached_metrics_to_node_resource(r, cache);
+                }
+                return (vols, reason);
+            }
+            Err(()) => {
+                cache.nodes_proxy_forbidden = true;
+                return (
+                    Vec::new(),
+                    "Access denied (nodes/proxy RBAC required)".into(),
+                );
+            }
+        }
+    }
+    (Vec::new(), String::new())
 }
