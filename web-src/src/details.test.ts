@@ -1,21 +1,27 @@
 import { describe, expect, it } from "vitest";
 import { autoFitColumnWidths, tableColumns } from "./columns";
 import {
+  applyNodeMetricsPatchesToResources,
   applyWatchDeltaToSnapshot,
   classifyIncomingNamespaceSnapshot,
   computeNamespaceScopeSignature,
   computePollDelayMs,
   computeVirtualWindow,
+  computeVisibleNodeNames,
   formatCompactAge,
   formatGroundTruthSearchSummary,
   formatNamespaceButtonLabel,
+  formatNodeDiskTooltip,
   formatPaginationStatus,
+  getDiskSeverityColor,
+  getNodeDiskSortValue,
   isPluginWindowActive,
   isResourceInNamespaceScope,
   matchesEventSearch,
   matchesResourceSearch,
   NS_OPTION_ROW_HEIGHT,
   NS_VIEWPORT_HEIGHT,
+  parseNodeMetricRatio,
   pruneSnapshotToNamespaceScope,
   resolveSelectedNamespaces,
   shouldRunClusterGroundTruthSearch,
@@ -663,5 +669,125 @@ describe("ResourceDetails helpers", () => {
     expect(WorkspaceFileIcon({ icon: "kustomize-patch" }).props["aria-label"]).toBe("Kustomize patch");
     expect(WorkspaceFileIcon({ icon: "kubernetes" }).props["aria-label"]).toBe("Kubernetes manifest");
     expect(WorkspaceFileIcon({}).props["aria-label"]).toBe("Kubernetes manifest");
+  });
+
+  it("normalizes cross-unit Node metrics, handles unloaded placeholders, and scores multi-volume disks", () => {
+    // Cross-unit Gi vs Ti computes true byte percentage (~16.4%), never 320 / 1.9 = 100%
+    const disk = parseNodeMetricRatio("320.0Gi/1.9Ti", "bytes");
+    expect(disk).not.toBeNull();
+    expect(disk!.hasUsage).toBe(true);
+    expect(disk!.pct).toBeGreaterThan(15);
+    expect(disk!.pct).toBeLessThan(18);
+
+    // Unloaded `"— / <cap>"` renders an empty bar (0%) with negative sort sentinel (-1)
+    const unloaded = parseNodeMetricRatio("—/13.9Ti", "bytes");
+    expect(unloaded).not.toBeNull();
+    expect(unloaded!.hasUsage).toBe(false);
+    expect(unloaded!.pct).toBe(0);
+    expect(unloaded!.usedVal).toBe(-1);
+    expect(parseNodeMetricRatio("N/A", "bytes")).toBeNull();
+
+    // Disk severity colors match kubelet DiskPressure thresholds
+    expect(getDiskSeverityColor(16)).toBe("#00a7a0");
+    expect(getDiskSeverityColor(80)).toBe("#e08e2b");
+    expect(getDiskSeverityColor(92)).toBe("#d9534f");
+
+    // Multi-volume tooltip & hottest-first sorting
+    const gpuNode = {
+      kind: "Node",
+      name: "gpu-node-0",
+      namespace: "",
+      status: "Ready",
+      ready: "v1.33.2",
+      age: "4d",
+      detail: "10.0.0.1",
+      containers: [],
+      ports: [],
+      data_keys: [],
+      cpu: "—/126.62",
+      memory: "—/857.9Gi",
+      disk: "320.0Gi/1.9Ti",
+      disk_volumes: [
+        { name: "/dev/root", used_bytes: 343_618_883_584, capacity_bytes: 2_129_040_162_816 },
+        { name: "/dev/md0", used_bytes: 507_129_606_144, capacity_bytes: 15_236_062_969_856 },
+        { name: "/dev/sda1", used_bytes: 1_519_616, capacity_bytes: 1_081_099_079_680 },
+      ],
+    };
+    const unloadedNode = {
+      ...gpuNode,
+      name: "rb-denied-node",
+      disk: "—/247.9Gi",
+      disk_volumes: [],
+      disk_reason: "Access denied (nodes/proxy RBAC required)",
+    };
+
+    expect(getNodeDiskSortValue(gpuNode)).toBeCloseTo(343_618_883_584 / 2_129_040_162_816, 4);
+    expect(getNodeDiskSortValue(unloadedNode)).toBe(-1);
+    expect(getNodeDiskSortValue(gpuNode)).toBeGreaterThan(getNodeDiskSortValue(unloadedNode));
+
+    const multiTip = formatNodeDiskTooltip(gpuNode);
+    expect(multiTip).toContain("3 volumes");
+    expect(multiTip).toContain("/dev/root");
+    expect(multiTip).toContain("/dev/md0");
+    expect(multiTip).toContain("/dev/sda1");
+
+    const deniedTip = formatNodeDiskTooltip(unloadedNode, { nodesProxyForbidden: true });
+    expect(deniedTip).toContain("nodes/proxy RBAC required");
+    expect(deniedTip).toContain("247.9Gi");
+
+    // Visible-row window selects only on-screen nodes + small buffer, excluding large overscan
+    const manyNodes = Array.from({ length: 200 }, (_, i) => ({
+      ...gpuNode,
+      name: `node-${i}`,
+    }));
+    const vis = computeVisibleNodeNames(manyNodes, VIRTUAL_ROW_HEIGHT * 50, VIRTUAL_ROW_HEIGHT * 10);
+    expect(vis[0]).toBe("node-48");
+    expect(vis[vis.length - 1]).toBe("node-61");
+    expect(vis.length).toBeLessThanOrEqual(24);
+
+    // Progressive node-metrics patches merge numerators onto denominators & preserve live metrics across watch heartbeats
+    const patched = applyNodeMetricsPatchesToResources([gpuNode], [
+      {
+        name: "gpu-node-0",
+        cpu_used: "7.24",
+        mem_used: "76.7Gi",
+        disk: "320.0Gi/1.9Ti",
+        disk_volumes: gpuNode.disk_volumes,
+        disk_reason: "",
+      },
+    ]);
+    expect(patched[0].cpu).toBe("7.24/126.62");
+    expect(patched[0].memory).toBe("76.7Gi/857.9Gi");
+
+    const afterHeartbeat = applyWatchDeltaToSnapshot(
+      {
+        connected: true,
+        current_context: "falcon-phx-gb-staging",
+        contexts: ["falcon-phx-gb-staging"],
+        cluster_catalog: [],
+        current_namespace: "default",
+        all_namespaces: true,
+        namespaces: ["default"],
+        resources: patched,
+        events: [],
+        helm_releases: [],
+      },
+      {
+        category: "Node",
+        upserts: [
+          {
+            ...gpuNode,
+            cpu: "—/126.62",
+            memory: "—/857.9Gi",
+            disk: "—/13.9Ti",
+            disk_volumes: [],
+          },
+        ],
+      },
+    );
+    expect(afterHeartbeat.resources[0].cpu).toBe("7.24/126.62");
+    expect(afterHeartbeat.resources[0].memory).toBe("76.7Gi/857.9Gi");
+    expect(afterHeartbeat.resources[0].disk).toBe("320.0Gi/1.9Ti");
+    expect(afterHeartbeat.resources[0].disk_volumes?.length).toBe(3);
   });
 });

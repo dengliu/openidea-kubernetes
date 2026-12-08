@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { PodTerminal, dispatchPtyEvent } from "./PodTerminal";
 import { autoFitColumnWidths, tableColumns, type ColumnLayout, type TextMeasurer } from "./columns";
-import { ResourceDetails, cpuUnitsToNumber, unitsToBytes } from "./ResourceDetails";
+import { ResourceDetails, bytesToUnits, cpuUnitsToNumber, unitsToBytes } from "./ResourceDetails";
 import type {
   CategoryPageInfo,
   ClusterContextInfo,
@@ -10,6 +10,8 @@ import type {
   ClusterSnapshot,
   ColumnDef,
   ContainerStateBadge,
+  NodeDiskVolume,
+  NodeMetricPatch,
   RemoteSearchState,
   WorkspaceManifest,
 } from "./types";
@@ -400,7 +402,7 @@ const NODE_COLUMNS: ColumnDef[] = [
   { id: "name", label: "Name", defaultWidth: 220, defaultVisible: true },
   { id: "node_cpu", label: "CPU", defaultWidth: 96, defaultVisible: true },
   { id: "node_memory", label: "Memory", defaultWidth: 106, defaultVisible: true },
-  { id: "node_disk", label: "Disk", defaultWidth: 68, defaultVisible: true },
+  { id: "node_disk", label: "Disk", defaultWidth: 120, defaultVisible: true },
   { id: "node_roles", label: "Roles", defaultWidth: 95, defaultVisible: true },
   { id: "node_taints", label: "Taints", defaultWidth: 65, defaultVisible: true },
   { id: "node_version", label: "Version", defaultWidth: 88, defaultVisible: true },
@@ -1050,11 +1052,32 @@ export function applyWatchDeltaToSnapshot(
       const existingIdx = idxByKey.get(key);
       if (existingIdx !== undefined) {
         const old = nextResources[existingIdx];
-        nextResources[existingIdx] = {
-          ...item,
-          cpu: item.cpu || old.cpu || "",
-          memory: item.memory || old.memory || "",
-        };
+        if (item.kind === "Node") {
+          const keepCpu = !hasLiveMetricUsage(item.cpu) && hasLiveMetricUsage(old.cpu);
+          const keepMem = !hasLiveMetricUsage(item.memory) && hasLiveMetricUsage(old.memory);
+          const keepDisk =
+            !hasLiveMetricUsage(item.disk) &&
+            (!item.disk_volumes || item.disk_volumes.length === 0) &&
+            (hasLiveMetricUsage(old.disk) || (old.disk_volumes && old.disk_volumes.length > 0));
+          nextResources[existingIdx] = {
+            ...item,
+            cpu: keepCpu ? old.cpu || "" : item.cpu || old.cpu || "",
+            memory: keepMem ? old.memory || "" : item.memory || old.memory || "",
+            disk: keepDisk ? old.disk || "" : item.disk || old.disk || "",
+            disk_volumes: keepDisk
+              ? old.disk_volumes
+              : item.disk_volumes && item.disk_volumes.length > 0
+                ? item.disk_volumes
+                : old.disk_volumes,
+            disk_reason: keepDisk ? old.disk_reason || "" : item.disk_reason || old.disk_reason || "",
+          };
+        } else {
+          nextResources[existingIdx] = {
+            ...item,
+            cpu: item.cpu || old.cpu || "",
+            memory: item.memory || old.memory || "",
+          };
+        }
       } else {
         idxByKey.set(key, nextResources.length);
         nextResources.push(item);
@@ -1116,6 +1139,178 @@ export function computePollDelayMs(durationMs: number, itemCount: number): numbe
   if (durationMs >= 2000 || itemCount >= 1500) return 15000;
   if (durationMs >= 800 || itemCount >= 400) return 10000;
   return 5000;
+}
+
+export function hasLiveMetricUsage(raw: string | undefined): boolean {
+  if (!raw || !raw.includes("/")) return false;
+  const u = raw.split("/")[0].trim();
+  return Boolean(u && u !== "—" && u !== "-");
+}
+
+export interface ParsedNodeMetricRatio {
+  usedText: string;
+  totalText: string;
+  hasUsage: boolean;
+  usedVal: number;
+  totalVal: number;
+  pct: number;
+}
+
+export function parseNodeMetricRatio(
+  raw: string | undefined,
+  mode: "cpu" | "bytes",
+): ParsedNodeMetricRatio | null {
+  if (!raw || !raw.includes("/")) return null;
+  const [uRaw = "", aRaw = ""] = raw.split("/");
+  const aTrim = aRaw.trim();
+  const totalVal = mode === "cpu" ? cpuUnitsToNumber(aTrim) : unitsToBytes(aTrim);
+  if (!Number.isFinite(totalVal) || totalVal <= 0) return null;
+  const uTrim = uRaw.trim();
+  const hasUsage = Boolean(uTrim && uTrim !== "—" && uTrim !== "-");
+  if (!hasUsage) {
+    return {
+      usedText: "—",
+      totalText: aTrim,
+      hasUsage: false,
+      usedVal: -1,
+      totalVal,
+      pct: 0,
+    };
+  }
+  const usedVal = mode === "cpu" ? cpuUnitsToNumber(uTrim) : unitsToBytes(uTrim);
+  const pct = Number.isFinite(usedVal) ? Math.min(100, Math.max(0, (usedVal / totalVal) * 100)) : 0;
+  return {
+    usedText: uTrim,
+    totalText: aTrim,
+    hasUsage: true,
+    usedVal: Number.isFinite(usedVal) ? usedVal : 0,
+    totalVal,
+    pct,
+  };
+}
+
+export function getDiskSeverityColor(pct: number): string {
+  if (pct >= 90) return "#d9534f";
+  if (pct >= 80) return "#e08e2b";
+  return "#00a7a0";
+}
+
+export function getNodeDiskSortValue(res: ClusterResource): number {
+  const vols = res.disk_volumes;
+  if (vols && vols.length > 0 && vols[0].capacity_bytes > 0) {
+    return vols[0].used_bytes / vols[0].capacity_bytes;
+  }
+  const parsed = parseNodeMetricRatio(res.disk, "bytes");
+  if (parsed && parsed.hasUsage && parsed.totalVal > 0) {
+    return parsed.usedVal / parsed.totalVal;
+  }
+  return -1;
+}
+
+export function formatNodeDiskTooltip(
+  res: ClusterResource,
+  meta: { loading?: boolean; nodesProxyForbidden?: boolean } = {},
+): string {
+  const vols = res.disk_volumes;
+  if (vols && vols.length > 0) {
+    if (vols.length === 1) {
+      const v = vols[0];
+      const pct = v.capacity_bytes > 0 ? (v.used_bytes / v.capacity_bytes) * 100 : 0;
+      return `Disk (${v.name}): ${pct.toFixed(1)}% (${bytesToUnits(v.used_bytes, 1)} / ${bytesToUnits(v.capacity_bytes, 1)})`;
+    }
+    const lines = [`Disks (${vols.length} volumes — showing highest usage):`];
+    for (const v of vols) {
+      const pct = v.capacity_bytes > 0 ? (v.used_bytes / v.capacity_bytes) * 100 : 0;
+      lines.push(
+        `${v.name}: ${pct.toFixed(1)}% (${bytesToUnits(v.used_bytes, 1)} / ${bytesToUnits(v.capacity_bytes, 1)})`,
+      );
+    }
+    return lines.join("\n");
+  }
+  const parsed = parseNodeMetricRatio(res.disk, "bytes");
+  if (parsed) {
+    if (parsed.hasUsage) {
+      return `Disk: ${parsed.pct.toFixed(1)}% (${parsed.usedText} / ${parsed.totalText})`;
+    }
+    if (res.disk_reason) {
+      return `Disk: live usage unavailable (${res.disk_reason}; capacity: ${parsed.totalText})`;
+    }
+    if (meta.nodesProxyForbidden) {
+      return `Disk: live usage unavailable (Access denied: nodes/proxy RBAC required; capacity: ${parsed.totalText})`;
+    }
+    if (meta.loading) {
+      return `Disk: loading live usage… (capacity: ${parsed.totalText})`;
+    }
+    return `Disk: live usage unavailable (capacity: ${parsed.totalText})`;
+  }
+  return res.disk_reason ? `Disk: ${res.disk_reason}` : "Disk: metrics not available";
+}
+
+export function computeVisibleNodeNames(
+  rows: ClusterResource[],
+  scrollTop: number,
+  viewportHeight: number,
+  rowHeight = VIRTUAL_ROW_HEIGHT,
+  buffer = 2,
+  maxCount = 24,
+): string[] {
+  if (rows.length === 0 || rowHeight <= 0) return [];
+  const safeHeight = Math.max(120, viewportHeight || 600);
+  const firstVisible = Math.max(0, Math.floor(scrollTop / rowHeight));
+  const visibleCount = Math.ceil(safeHeight / rowHeight);
+  const start = Math.max(0, firstVisible - buffer);
+  const end = Math.min(rows.length, firstVisible + visibleCount + buffer);
+  const names: string[] = [];
+  for (let i = start; i < end && names.length < maxCount; i++) {
+    const r = rows[i];
+    if (r && r.kind === "Node" && r.name) {
+      names.push(r.name);
+    }
+  }
+  return names;
+}
+
+function mergeMetricValue(existing: string | undefined, full: string | undefined, used: string | undefined): string {
+  if (full && hasLiveMetricUsage(full)) return full;
+  if (used && existing && existing.includes("/")) {
+    const denom = existing.split("/")[1];
+    if (denom) return `${used}/${denom}`;
+  }
+  if (full) return full;
+  return existing || "";
+}
+
+export function applyNodeMetricsPatchesToResources(
+  resources: ClusterResource[],
+  patches: NodeMetricPatch[],
+): ClusterResource[] {
+  if (!resources.length || !patches.length) return resources;
+  const byName = new Map<string, NodeMetricPatch>();
+  for (const p of patches) {
+    if (p && p.name) byName.set(p.name, p);
+  }
+  if (byName.size === 0) return resources;
+  let changed = false;
+  const next = resources.map((r) => {
+    if (r.kind !== "Node") return r;
+    const p = byName.get(r.name);
+    if (!p) return r;
+    changed = true;
+    const nextCpu = mergeMetricValue(r.cpu, p.cpu, p.cpu_used);
+    const nextMem = mergeMetricValue(r.memory, p.memory, p.mem_used);
+    const nextDisk = p.disk !== undefined && p.disk !== "" ? p.disk : r.disk || "";
+    const nextVols = p.disk_volumes !== undefined ? p.disk_volumes : r.disk_volumes;
+    const nextReason = p.disk_reason !== undefined ? p.disk_reason : r.disk_reason || "";
+    return {
+      ...r,
+      cpu: nextCpu,
+      memory: nextMem,
+      disk: nextDisk,
+      disk_volumes: nextVols,
+      disk_reason: nextReason,
+    };
+  });
+  return changed ? next : resources;
 }
 
 export function isPluginWindowActive(
@@ -1568,6 +1763,20 @@ export function App() {
   const [drawerExtraPods, setDrawerExtraPods] = useState<ClusterResource[]>([]);
   const [drawerExtraResources, setDrawerExtraResources] = useState<ClusterResource[]>([]);
   const [drawerExtraEvents, setDrawerExtraEvents] = useState<ClusterEvent[]>([]);
+  const [drawerNodeDiskVolumes, setDrawerNodeDiskVolumes] = useState<NodeDiskVolume[]>([]);
+  const [drawerNodeDiskReason, setDrawerNodeDiskReason] = useState<string>("");
+  const [nodeMetricsMeta, setNodeMetricsMeta] = useState<{
+    topUnavailable: boolean;
+    nodesProxyForbidden: boolean;
+    loading: boolean;
+  }>({ topUnavailable: false, nodesProxyForbidden: false, loading: false });
+  const snapshotContextRef = useRef<string>("");
+  snapshotContextRef.current = snapshot.current_context;
+  const nodeMetricsInFlightRef = useRef<number>(0);
+  const nodeMetricsForceRef = useRef<boolean>(false);
+  const nodeMetricsRequestedRef = useRef<Map<string, number>>(new Map());
+  const nodeTopRequestedAtRef = useRef<{ context: string; at: number }>({ context: "", at: 0 });
+  const [nodeMetricsTrigger, setNodeMetricsTrigger] = useState<number>(0);
   const [selectedResourceFallback, setSelectedResourceFallback] = useState<ClusterResource | null>(null);
   const [drawerRawText, setDrawerRawText] = useState<string>("");
   const [yamlDraft, setYamlDraft] = useState<string>("");
@@ -1904,6 +2113,49 @@ export function App() {
           });
           return;
         }
+        if (m.op === "node-metrics") {
+          const msgCtx = typeof m.context === "string" ? m.context : "";
+          if (msgCtx && snapshotContextRef.current && msgCtx !== snapshotContextRef.current) {
+            return;
+          }
+          const patches: NodeMetricPatch[] = Array.isArray(m.nodes) ? m.nodes : [];
+          const now = Date.now();
+          if (msgCtx) {
+            for (const p of patches) {
+              if (p && p.name && (p.disk_volumes !== undefined || p.disk_reason !== undefined)) {
+                nodeMetricsRequestedRef.current.set(`${msgCtx}|${p.name}`, now);
+              }
+            }
+          }
+          if (patches.length > 0) {
+            setSnapshot((prev) => {
+              const nextResources = applyNodeMetricsPatchesToResources(prev.resources || [], patches);
+              return nextResources === prev.resources ? prev : { ...prev, resources: nextResources };
+            });
+            setRemoteSearch((prev) => {
+              if (!prev || prev.category !== "Node") return prev;
+              const nextResources = applyNodeMetricsPatchesToResources(prev.resources || [], patches);
+              return nextResources === prev.resources ? prev : { ...prev, resources: nextResources };
+            });
+          }
+          const isDone = m.done === true;
+          const hasMore = Boolean(m.hasMore);
+          setNodeMetricsMeta((prev) => ({
+            topUnavailable: typeof m.topUnavailable === "boolean" ? m.topUnavailable : prev.topUnavailable,
+            nodesProxyForbidden:
+              typeof m.nodesProxyForbidden === "boolean" ? m.nodesProxyForbidden : prev.nodesProxyForbidden,
+            loading: isDone ? hasMore : prev.loading,
+          }));
+          if (isDone) {
+            nodeMetricsInFlightRef.current = 0;
+            if (hasMore && isPluginWindowActive(document)) {
+              window.setTimeout(() => {
+                setNodeMetricsTrigger((n) => (n + 1) % 1_000_000);
+              }, 80);
+            }
+          }
+          return;
+        }
         if (m.op === "watch-delta") {
           watchInFlightSinceRef.current = 0;
           setCategoryWatching(Boolean(m.categoryWatching));
@@ -2044,6 +2296,8 @@ export function App() {
           setDrawerExtraPods(Array.isArray(m.relatedPods) ? m.relatedPods : []);
           setDrawerExtraResources(Array.isArray(m.relatedResources) ? m.relatedResources : []);
           setDrawerExtraEvents(Array.isArray(m.events) ? m.events : []);
+          setDrawerNodeDiskVolumes(Array.isArray(m.nodeDiskVolumes) ? m.nodeDiskVolumes : []);
+          setDrawerNodeDiskReason(typeof m.nodeDiskReason === "string" ? m.nodeDiskReason : "");
         } else if (m.op === "detail") {
           const text = m.text || "";
           setDrawerRawText(text);
@@ -2209,6 +2463,13 @@ export function App() {
     setBulkDeleteConfirmOpen(false);
     setDrawerOpen(false);
     setDrawerJson(null);
+    setDrawerNodeDiskVolumes([]);
+    setDrawerNodeDiskReason("");
+    nodeMetricsInFlightRef.current = 0;
+    nodeMetricsForceRef.current = false;
+    nodeMetricsRequestedRef.current.clear();
+    nodeTopRequestedAtRef.current = { context: "", at: 0 };
+    setNodeMetricsMeta({ topUnavailable: false, nodesProxyForbidden: false, loading: false });
     setActiveKind(nextKind);
     setSnapshot((prev) => ({
       ...prev,
@@ -2605,13 +2866,30 @@ export function App() {
         );
     return list.slice().sort((a, b) => {
       if (sortCol === "cpu" || sortCol === "node_cpu") {
-        const av = cpuUnitsToNumber((a.cpu || "").split("/")[0]);
-        const bv = cpuUnitsToNumber((b.cpu || "").split("/")[0]);
+        const av =
+          sortCol === "node_cpu"
+            ? (parseNodeMetricRatio(a.cpu, "cpu")?.usedVal ?? -1)
+            : cpuUnitsToNumber((a.cpu || "").split("/")[0]);
+        const bv =
+          sortCol === "node_cpu"
+            ? (parseNodeMetricRatio(b.cpu, "cpu")?.usedVal ?? -1)
+            : cpuUnitsToNumber((b.cpu || "").split("/")[0]);
         return sortAsc ? av - bv : bv - av;
       }
       if (sortCol === "memory" || sortCol === "node_memory") {
-        const av = unitsToBytes((a.memory || "").split("/")[0]);
-        const bv = unitsToBytes((b.memory || "").split("/")[0]);
+        const av =
+          sortCol === "node_memory"
+            ? (parseNodeMetricRatio(a.memory, "bytes")?.usedVal ?? -1)
+            : unitsToBytes((a.memory || "").split("/")[0]);
+        const bv =
+          sortCol === "node_memory"
+            ? (parseNodeMetricRatio(b.memory, "bytes")?.usedVal ?? -1)
+            : unitsToBytes((b.memory || "").split("/")[0]);
+        return sortAsc ? av - bv : bv - av;
+      }
+      if (sortCol === "node_disk") {
+        const av = getNodeDiskSortValue(a);
+        const bv = getNodeDiskSortValue(b);
         return sortAsc ? av - bv : bv - av;
       }
       if (sortCol === "restarts" || sortCol === "node_taints") {
@@ -2969,8 +3247,12 @@ export function App() {
             return res.memory?.includes("/")
               ? Math.max(106, textW(measure, res.memory.replace("/", " / ")))
               : textW(measure, "N/A");
-          case "node_disk":
-            return textW(measure, "N/A");
+          case "node_disk": {
+            if (!res.disk?.includes("/")) return textW(measure, "N/A");
+            const extraCnt = res.disk_volumes && res.disk_volumes.length > 1 ? res.disk_volumes.length - 1 : 0;
+            const badgeW = extraCnt > 0 ? Math.ceil(measure(`+${extraCnt}`)) + 14 : 0;
+            return Math.max(112, textW(measure, res.disk.replace("/", " / ")) + badgeW);
+          }
           case "node_roles":
             return textW(measure, res.host_ip || "");
           case "node_taints":
@@ -3151,6 +3433,73 @@ export function App() {
     () => filteredResources.slice(virtualWin.start, virtualWin.end),
     [filteredResources, virtualWin.start, virtualWin.end],
   );
+
+  const visibleNodeNames = useMemo(() => {
+    if (activeKind !== "Node") return [];
+    return computeVisibleNodeNames(filteredResources, tableScrollTop, tableViewportHeight);
+  }, [activeKind, filteredResources, tableScrollTop, tableViewportHeight]);
+  const visibleNodeNamesKey = visibleNodeNames.join(",");
+
+  // Debounced on-demand Node metrics fetcher: hydrates cluster-wide CPU/Memory (gzipped
+  // metrics.k8s.io/v1beta1/nodes) and visible-row multi-volume Disk metrics (cAdvisor -> stats/summary).
+  useEffect(() => {
+    if (!snapshot.connected || activeKind !== "Node" || visibleNodeNames.length === 0) {
+      return;
+    }
+    const ctx = snapshot.current_context;
+    const id = window.setTimeout(() => {
+      const now = Date.now();
+      if (nodeMetricsInFlightRef.current > 0 && now - nodeMetricsInFlightRef.current < 10_000) {
+        return;
+      }
+      const force = nodeMetricsForceRef.current;
+      const topState = nodeTopRequestedAtRef.current;
+      const needTop = force || topState.context !== ctx || now - topState.at >= 30_000;
+      const needDiskNodes =
+        !force && nodeMetricsMeta.nodesProxyForbidden
+          ? []
+          : visibleNodeNames.filter((n) => {
+              if (force) return true;
+              const last = nodeMetricsRequestedRef.current.get(`${ctx}|${n}`) ?? 0;
+              return now - last >= 45_000;
+            });
+      if (!needTop && needDiskNodes.length === 0) {
+        return;
+      }
+      nodeMetricsForceRef.current = false;
+      nodeMetricsInFlightRef.current = now;
+      if (needTop) {
+        nodeTopRequestedAtRef.current = { context: ctx, at: now };
+      }
+      setNodeMetricsMeta((prev) => ({ ...prev, loading: true }));
+      sendToBackend({
+        op: "fetch-node-metrics",
+        context: ctx,
+        nodeNames: needDiskNodes.length > 0 ? needDiskNodes : visibleNodeNames,
+        includeClusterTop: needTop,
+        force,
+      });
+    }, 150);
+    return () => window.clearTimeout(id);
+  }, [
+    snapshot.connected,
+    snapshot.current_context,
+    activeKind,
+    visibleNodeNamesKey,
+    nodeMetricsMeta.nodesProxyForbidden,
+    nodeMetricsTrigger,
+  ]);
+
+  // Periodic active-window refresh for Node metrics (every 30s) while viewing Nodes
+  useEffect(() => {
+    if (!snapshot.connected || activeKind !== "Node") return;
+    const id = window.setInterval(() => {
+      if (isPluginWindowActive(document)) {
+        setNodeMetricsTrigger((n) => (n + 1) % 1_000_000);
+      }
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, [snapshot.connected, snapshot.current_context, activeKind]);
 
   const visibleEvents = useMemo(
     () => filteredEvents.slice(virtualWin.start, virtualWin.end),
@@ -3607,6 +3956,8 @@ export function App() {
       setDrawerExtraPods([]);
       setDrawerExtraResources([]);
       setDrawerExtraEvents([]);
+      setDrawerNodeDiskVolumes(res.kind === "Node" ? res.disk_volumes || [] : []);
+      setDrawerNodeDiskReason(res.kind === "Node" ? res.disk_reason || "" : "");
       sendToBackend({
         op: "inspect-json",
         kind: res.kind,
@@ -3828,43 +4179,83 @@ export function App() {
         return <span className={`fl-status-text ${statusClass(displayStatus)}`}>{displayStatus}</span>;
       }
       case "node_cpu": {
-        const [uStr, aStr] = (res.cpu || "").split("/");
-        const u = parseFloat(uStr || "");
-        const a = parseFloat(aStr || "");
-        if (!Number.isFinite(a) || a <= 0) return <span>N/A</span>;
-        const pct = Math.min(100, Math.max(0, (u / a) * 100));
+        const parsed = parseNodeMetricRatio(res.cpu, "cpu");
+        if (!parsed) return <span>N/A</span>;
+        const tip = parsed.hasUsage
+          ? `CPU: ${parsed.pct.toFixed(1)}% (${parsed.usedText} / ${parsed.totalText} cores)`
+          : nodeMetricsMeta.topUnavailable
+            ? `CPU: live usage unavailable (metrics.k8s.io unavailable; allocatable: ${parsed.totalText} cores)`
+            : nodeMetricsMeta.loading
+              ? `CPU: loading live usage… (allocatable: ${parsed.totalText} cores)`
+              : `CPU: live usage unavailable (allocatable: ${parsed.totalText} cores)`;
         return (
-          <div className="fl-node-metric-cell" title={`CPU: ${pct.toFixed(1)}% (${uStr} / ${aStr} cores)`}>
+          <div className="fl-node-metric-cell" title={tip}>
             <div className="fl-line-progress">
               <div
                 className="fl-line-progress-fill"
-                style={{ width: `${pct > 0 ? Math.max(3, pct) : 0}%`, background: "#326ce5" }}
+                style={{ width: `${parsed.hasUsage && parsed.pct > 0 ? Math.max(3, parsed.pct) : 0}%`, background: "#326ce5" }}
               />
             </div>
-            <div className="fl-node-metric-text">{`${uStr} / ${aStr}`}</div>
+            <div className="fl-node-metric-text">
+              <span className={parsed.hasUsage ? undefined : "fl-node-metric-muted"}>
+                {`${parsed.usedText} / ${parsed.totalText}`}
+              </span>
+            </div>
           </div>
         );
       }
       case "node_memory": {
-        const [uStr, aStr] = (res.memory || "").split("/");
-        const u = parseFloat(uStr || "");
-        const a = parseFloat(aStr || "");
-        if (!Number.isFinite(a) || a <= 0) return <span>N/A</span>;
-        const pct = Math.min(100, Math.max(0, (u / a) * 100));
+        const parsed = parseNodeMetricRatio(res.memory, "bytes");
+        if (!parsed) return <span>N/A</span>;
+        const tip = parsed.hasUsage
+          ? `Memory: ${parsed.pct.toFixed(1)}% (${parsed.usedText} / ${parsed.totalText})`
+          : nodeMetricsMeta.topUnavailable
+            ? `Memory: live usage unavailable (metrics.k8s.io unavailable; allocatable: ${parsed.totalText})`
+            : nodeMetricsMeta.loading
+              ? `Memory: loading live usage… (allocatable: ${parsed.totalText})`
+              : `Memory: live usage unavailable (allocatable: ${parsed.totalText})`;
         return (
-          <div className="fl-node-metric-cell" title={`Memory: ${pct.toFixed(1)}% (${uStr} / ${aStr})`}>
+          <div className="fl-node-metric-cell" title={tip}>
             <div className="fl-line-progress">
               <div
                 className="fl-line-progress-fill"
-                style={{ width: `${pct > 0 ? Math.max(3, pct) : 0}%`, background: "#c94bce" }}
+                style={{ width: `${parsed.hasUsage && parsed.pct > 0 ? Math.max(3, parsed.pct) : 0}%`, background: "#c94bce" }}
               />
             </div>
-            <div className="fl-node-metric-text">{`${uStr} / ${aStr}`}</div>
+            <div className="fl-node-metric-text">
+              <span className={parsed.hasUsage ? undefined : "fl-node-metric-muted"}>
+                {`${parsed.usedText} / ${parsed.totalText}`}
+              </span>
+            </div>
           </div>
         );
       }
-      case "node_disk":
-        return <span>N/A</span>;
+      case "node_disk": {
+        const parsed = parseNodeMetricRatio(res.disk, "bytes");
+        const tip = formatNodeDiskTooltip(res, nodeMetricsMeta);
+        if (!parsed) return <span title={tip}>N/A</span>;
+        const extraVols = res.disk_volumes && res.disk_volumes.length > 1 ? res.disk_volumes.length - 1 : 0;
+        const barColor = getDiskSeverityColor(parsed.pct);
+        return (
+          <div className="fl-node-metric-cell" title={tip}>
+            <div className="fl-line-progress">
+              <div
+                className="fl-line-progress-fill"
+                style={{
+                  width: `${parsed.hasUsage && parsed.pct > 0 ? Math.max(3, parsed.pct) : 0}%`,
+                  background: barColor,
+                }}
+              />
+            </div>
+            <div className="fl-node-metric-text">
+              <span className={parsed.hasUsage ? undefined : "fl-node-metric-muted"}>
+                {`${parsed.usedText} / ${parsed.totalText}`}
+              </span>
+              {extraVols > 0 && <span className="fl-disk-multi-badge">{`+${extraVols}`}</span>}
+            </div>
+          </div>
+        );
+      }
       case "node_roles":
         return <span>{res.host_ip || ""}</span>;
       case "node_taints":
@@ -4521,6 +4912,14 @@ export function App() {
                 setLoadingMore(false);
                 setPageLoading(true);
                 resetScrollToTop();
+                if (activeKind === "Node") {
+                  nodeMetricsInFlightRef.current = 0;
+                  nodeMetricsForceRef.current = true;
+                  nodeMetricsRequestedRef.current.clear();
+                  nodeTopRequestedAtRef.current = { context: "", at: 0 };
+                  setNodeMetricsMeta({ topUnavailable: false, nodesProxyForbidden: false, loading: true });
+                  setNodeMetricsTrigger((n) => (n + 1) % 1_000_000);
+                }
                 sendToBackend({ op: "load-category", category: activeKind, limit: pageSize, pageIndex: 1 });
                 sendToBackend({ op: "sync-cluster", context: snapshot.current_context });
                 if (shouldRunClusterGroundTruthSearch(activeKind, searchQuery, activePageInfo)) {
@@ -6122,8 +6521,12 @@ export function App() {
                       ))}
                     </div>
                     <div className="fl-metrics-empty">
-                      {selectedResource.cpu || selectedResource.memory
-                        ? `Live usage — CPU: ${selectedResource.cpu || "N/A"} cores • Memory: ${selectedResource.memory || "N/A"}`
+                      {selectedResource.cpu || selectedResource.memory || selectedResource.disk
+                        ? `Live usage — CPU: ${selectedResource.cpu || "N/A"} cores • Memory: ${selectedResource.memory || "N/A"}${
+                            selectedResource.kind === "Node" && selectedResource.disk
+                              ? ` • Disk: ${selectedResource.disk}`
+                              : ""
+                          }`
                         : "ⓘ Metrics not available at the moment"}
                     </div>
                   </div>
@@ -6137,6 +6540,8 @@ export function App() {
                   extraPods={drawerExtraPods}
                   extraResources={drawerExtraResources}
                   extraEvents={drawerExtraEvents}
+                  nodeDiskVolumes={drawerNodeDiskVolumes}
+                  nodeDiskReason={drawerNodeDiskReason}
                   formatCreatedDetailed={formatCreatedDetailed}
                   formatAgeShort={formatCompactAge}
                   statusClass={statusClass}

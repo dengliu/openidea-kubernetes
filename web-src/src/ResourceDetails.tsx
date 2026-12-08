@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import type { ClusterEvent, ClusterResource } from "./types";
+import type { ClusterEvent, ClusterResource, NodeDiskVolume } from "./types";
 
 export interface ResourceDetailsProps {
   selectedResource: ClusterResource;
@@ -9,6 +9,8 @@ export interface ResourceDetailsProps {
   extraPods: ClusterResource[];
   extraResources: ClusterResource[];
   extraEvents: ClusterEvent[];
+  nodeDiskVolumes?: NodeDiskVolume[];
+  nodeDiskReason?: string;
   formatCreatedDetailed: (iso?: string) => string;
   formatAgeShort: (iso?: string) => string;
   statusClass: (status: string) => string;
@@ -203,9 +205,19 @@ function DrawerSectionBanner({ children }: { children: React.ReactNode }) {
   return <div className="fl-section-banner">{children}</div>;
 }
 
-function LineProgress({ value, max, tooltip }: { value: number; max: number; tooltip?: string }) {
+function LineProgress({
+  value,
+  max,
+  tooltip,
+  color,
+}: {
+  value: number;
+  max: number;
+  tooltip?: string;
+  color?: string;
+}) {
   const pct = max > 0 ? Math.min(100, Math.max(0, (value / max) * 100)) : 0;
-  const barColor = pct >= 90 ? "#ce3933" : pct >= 75 ? "#ff9800" : "#326ce5";
+  const barColor = color ?? (pct >= 90 ? "#ce3933" : pct >= 75 ? "#ff9800" : "#326ce5");
   return (
     <div className="fl-line-progress" title={tooltip}>
       <div
@@ -1114,6 +1126,8 @@ export function ResourceDetails({
   extraPods,
   extraResources,
   extraEvents,
+  nodeDiskVolumes,
+  nodeDiskReason,
   formatCreatedDetailed,
   formatAgeShort,
   statusClass,
@@ -1309,6 +1323,59 @@ export function ResourceDetails({
             </DrawerRow>
           )}
           <ConditionsDrawerRow conditions={st.conditions} />
+
+          {(() => {
+            const volumes =
+              nodeDiskVolumes && nodeDiskVolumes.length > 0
+                ? nodeDiskVolumes
+                : selectedResource.disk_volumes || [];
+            const reason = nodeDiskReason || selectedResource.disk_reason || "";
+            if (volumes.length === 0 && !reason) return null;
+            return (
+              <>
+                <DrawerSectionBanner>Filesystems</DrawerSectionBanner>
+                {volumes.length > 0 ? (
+                  volumes.map((vol) => {
+                    const pct = vol.capacity_bytes > 0 ? Math.min(100, Math.max(0, (vol.used_bytes / vol.capacity_bytes) * 100)) : 0;
+                    const barColor = pct >= 90 ? "#d9534f" : pct >= 80 ? "#e08e2b" : "#00a7a0";
+                    const usedStr = bytesToUnits(vol.used_bytes, 1);
+                    const capStr = bytesToUnits(vol.capacity_bytes, 1);
+                    const availStr =
+                      vol.available_bytes !== undefined ? bytesToUnits(vol.available_bytes, 1) : null;
+                    const inodePct =
+                      vol.inodes_total && vol.inodes_total > 0 && vol.inodes_used !== undefined
+                        ? (vol.inodes_used / vol.inodes_total) * 100
+                        : null;
+                    const tip = [
+                      `${vol.name}: ${pct.toFixed(1)}% (${usedStr} / ${capStr})`,
+                      availStr ? `Available: ${availStr}` : "",
+                      inodePct !== null && vol.inodes_total
+                        ? `Inodes: ${inodePct.toFixed(1)}% (${(vol.inodes_used ?? 0).toLocaleString()} / ${vol.inodes_total.toLocaleString()})`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join("\n");
+                    return (
+                      <DrawerRow key={`fs-${vol.name}`} name={vol.name}>
+                        <div className="fl-drawer-fs-row" title={tip}>
+                          <LineProgress value={vol.used_bytes} max={vol.capacity_bytes} tooltip={tip} color={barColor} />
+                          <div className="fl-drawer-fs-meta">
+                            <span>{`${pct.toFixed(1)}% · ${usedStr} / ${capStr}`}</span>
+                            {availStr && <span className="fl-drawer-fs-sub">{`${availStr} free`}</span>}
+                            {inodePct !== null && <span className="fl-drawer-fs-sub">{`inodes ${inodePct.toFixed(1)}%`}</span>}
+                          </div>
+                        </div>
+                      </DrawerRow>
+                    );
+                  })
+                ) : (
+                  <DrawerRow name="Live usage">
+                    <span style={{ color: "var(--fl-fg-muted)" }}>{reason}</span>
+                  </DrawerRow>
+                )}
+              </>
+            );
+          })()}
 
           {st.capacity && Object.keys(st.capacity).length > 0 && (
             <>
