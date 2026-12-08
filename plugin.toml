@@ -1,12 +1,12 @@
 id = "dengliu.kubernetes"
 name = "Kubernetes"
-version = "0.3.17"
+version = "0.4.0"
 icon = "icons/kubernetes-logo.svg"
-description = "Manage Kubernetes clusters, Helm releases and Kustomize overlays: cluster explorer with live Pod logs, shell and port-forward, YAML completion, cross-resource navigation, gutter markers and manifest inspections."
+description = "Manage Kubernetes clusters, Helm releases and Kustomize overlays: cluster explorer with live Pod logs, shell and port-forward, YAML completion, cross-resource navigation, gutter markers, manifest inspections, and MCP tools."
 authors = ["Deng Liu"]
 homepage = "https://github.com/dengliu/openidea-kubernetes"
 license = "Apache-2.0"
-change-notes = "0.3.17 — add live multi-volume Node Disk metrics (hottest-disk bar, +N multi-volume badge, per-volume tooltip, and Filesystems drawer section via cAdvisor -> stats/summary -> ephemeral-storage fallback) and hydrate large-cluster Node CPU/Memory via gzipped metrics.k8s.io/v1beta1/nodes."
+change-notes = "0.4.0 — add 9 semantic MCP tools (get_state, list_resources, inspect_resource, inspect_manifests, navigate, open_pod_logs, open_resource_yaml, open_shell, mutate_resource) for AI agents via OpenIDEA's built-in MCP server, with deduplicated cold-start UI navigation and direct Wasm content-tab actions."
 categories = ["tools", "frameworks"]
 engines.openidea = "^1.8"
 wasm = "dist/plugin.wasm"

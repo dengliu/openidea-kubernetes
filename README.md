@@ -43,6 +43,12 @@ https://github.com/user-attachments/assets/b869f61b-4ccd-4d67-bee8-0b051e02c650
   - `k8s-dangling-service-selector`: `Service` selector does not match any workload in the project.
   - `k8s-unresolved-ref`: Reference to a `ConfigMap`, `Secret`, `Service`, or key not found in the workspace.
 
+### 3. Built-In MCP Tools for AI Agents (`src/mcp.rs`)
+Contributes 9 semantic tools (`dengliu_kubernetes__*`) to OpenIDEA's built-in MCP server (`[[contributes.mcpTools]]`), running under the plugin's own capability grants:
+- **Read-only inspection**: `get_state`, `list_resources`, `inspect_resource` (`yaml` / `json` / `describe` / Pod `logs`), and `inspect_manifests` (workspace/file inspections plus cluster `dry-run` and `diff`, optionally opening OpenIDEA's native Diff Viewer).
+- **UI handoff**: `navigate` (reveals the Kubernetes Explorer, switches context/namespaces/category/search, and opens the slide-over Details Drawer), `open_pod_logs` (native streaming CodeMirror log tab), and `open_resource_yaml` (native CodeMirror YAML tab with `Reload`, `Diff`, and `Save & Apply`).
+- **Confirmation-gated actions** (`destructive = true`): `open_shell` (Pod exec/debug, Node host/debug, and `kubectl port-forward`) and `mutate_resource` (`scale`, `rollout-restart`, `apply-manifest`, `delete`, `cordon`, `uncordon`, `trigger-cronjob`, `suspend-cronjob`, `resume-cronjob`).
+
 ## Architecture
 
 ![Architecture](./architecture.excalidraw.svg)
