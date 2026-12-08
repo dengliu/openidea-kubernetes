@@ -1,12 +1,12 @@
 id = "dengliu.kubernetes"
 name = "Kubernetes"
-version = "0.3.15"
+version = "0.3.16"
 icon = "icons/kubernetes-logo.svg"
 description = "Manage Kubernetes clusters, Helm releases and Kustomize overlays: cluster explorer with live Pod logs, shell and port-forward, YAML completion, cross-resource navigation, gutter markers and manifest inspections."
 authors = ["Deng Liu"]
 homepage = "https://github.com/dengliu/openidea-kubernetes"
 license = "Apache-2.0"
-change-notes = "0.3.15 — auto-fit resource table columns tightly to headers and loaded values with manual resize overrides and reset; add horizontal scrolling, pinned Name column, toolbar column picker, and persistent per-kind column layouts for narrow panes."
+change-notes = "0.3.16 — fix 5s activation timeout and 60s event timeout in large multi-project workspaces: make activate() and initial view render non-blocking, drop redundant full-workspace file scans, stop subscribing to **/*.json, scope file-opened/file-saved events, and apply files-changed updates incrementally per project."
 categories = ["tools", "frameworks"]
 engines.openidea = "^1.8"
 wasm = "dist/plugin.wasm"
