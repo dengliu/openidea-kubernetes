@@ -1,0 +1,42 @@
+{
+  "type": "object",
+  "properties": {
+    "kind": {
+      "type": "string",
+      "description": "Resource kind (e.g. Pod, Deployment, Service, Node, HelmRelease, or CR:<crd-name>)."
+    },
+    "name": {
+      "type": "string",
+      "description": "Resource name."
+    },
+    "namespace": {
+      "type": "string",
+      "description": "Namespace for namespaced resources; defaults to the currently selected namespace."
+    },
+    "context": {
+      "type": "string",
+      "description": "Optional kubeconfig context name; defaults to the currently selected context."
+    },
+    "format": {
+      "type": "string",
+      "enum": ["yaml", "json", "describe", "logs"],
+      "description": "Output format (default: yaml). Use `logs` for Pod container logs."
+    },
+    "container": {
+      "type": "string",
+      "description": "Optional container name when format is `logs`."
+    },
+    "tailLines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5000,
+      "description": "Optional number of trailing log lines when format is `logs`."
+    },
+    "previous": {
+      "type": "boolean",
+      "description": "When true and format is `logs`, fetches logs from the previous terminated container instance."
+    }
+  },
+  "required": ["kind", "name"],
+  "additionalProperties": false
+}

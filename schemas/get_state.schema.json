@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "properties": {
+    "refreshCatalog": {
+      "type": "boolean",
+      "description": "When true, reloads kubeconfig and Freelens cluster catalog metadata before returning."
+    },
+    "includeWorkspace": {
+      "type": "boolean",
+      "description": "When true (default), includes indexed workspace Kubernetes/Helm/Kustomize manifests summary."
+    }
+  },
+  "additionalProperties": false
+}

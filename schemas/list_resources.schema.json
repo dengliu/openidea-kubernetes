@@ -1,0 +1,33 @@
+{
+  "type": "object",
+  "properties": {
+    "kind": {
+      "type": "string",
+      "description": "Resource kind or category to list (e.g. Pod, Deployment, StatefulSet, DaemonSet, Service, Ingress, ConfigMap, Secret, Node, Namespace, Event, HelmRelease, CustomResourceDefinition, or CR:<crd-name>)."
+    },
+    "context": {
+      "type": "string",
+      "description": "Optional kubeconfig context name; defaults to the currently selected context."
+    },
+    "namespace": {
+      "type": "string",
+      "description": "Optional single namespace to query; overrides the currently selected namespace."
+    },
+    "allNamespaces": {
+      "type": "boolean",
+      "description": "When true, queries across all namespaces."
+    },
+    "search": {
+      "type": "string",
+      "description": "Optional substring/token filter applied to the returned resources."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 500,
+      "description": "Maximum number of items to return (default 100, max 500)."
+    }
+  },
+  "required": ["kind"],
+  "additionalProperties": false
+}

@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "properties": {
+    "pod": {
+      "type": "string",
+      "description": "Pod name to stream logs for."
+    },
+    "namespace": {
+      "type": "string",
+      "description": "Namespace of the Pod; defaults to the currently selected namespace."
+    },
+    "context": {
+      "type": "string",
+      "description": "Optional kubeconfig context name; defaults to the currently selected context."
+    },
+    "container": {
+      "type": "string",
+      "description": "Optional container name (recommended for multi-container Pods)."
+    },
+    "tailLines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000,
+      "description": "Number of initial lines to tail (default from plugin settings, typically 200)."
+    }
+  },
+  "required": ["pod"],
+  "additionalProperties": false
+}
