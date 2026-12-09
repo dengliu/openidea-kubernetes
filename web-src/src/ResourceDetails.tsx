@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import type { ClusterEvent, ClusterResource, NodeDiskVolume } from "./types";
+import type { ClusterEvent, ClusterResource, NodeDiskVolume, PodVolumeUsage } from "./types";
 
 export interface ResourceDetailsProps {
   selectedResource: ClusterResource;
@@ -11,6 +11,9 @@ export interface ResourceDetailsProps {
   extraEvents: ClusterEvent[];
   nodeDiskVolumes?: NodeDiskVolume[];
   nodeDiskReason?: string;
+  podVolumeUsages?: PodVolumeUsage[];
+  selectedChartVolume?: string;
+  onSelectChartVolume?: (volId: string) => void;
   formatCreatedDetailed: (iso?: string) => string;
   formatAgeShort: (iso?: string) => string;
   statusClass: (status: string) => string;
@@ -1049,71 +1052,225 @@ function PodEphemeralContainerSection({
   );
 }
 
+function volumeKindShortLabel(kindKey: string): string {
+  switch (kindKey) {
+    case "persistentVolumeClaim":
+      return "pvc";
+    case "configMap":
+      return "configMap";
+    case "emptyDir":
+      return "emptyDir";
+    case "hostPath":
+      return "hostPath";
+    case "projected":
+      return "projected";
+    case "secret":
+      return "secret";
+    case "csi":
+      return "csi";
+    case "downwardAPI":
+      return "downwardAPI";
+    default:
+      return kindKey;
+  }
+}
+
+const CHARTABLE_POD_VOL_KINDS = new Set([
+  "persistentVolumeClaim",
+  "emptyDir",
+  "ephemeral",
+  "csi",
+  "hostPath",
+  "nfs",
+  "fc",
+  "iscsi",
+  "awsElasticBlockStore",
+  "gcePersistentDisk",
+  "azureDisk",
+  "azureFile",
+]);
+
 function PodVolumesSection({
   volumes,
+  containers,
+  initContainers,
+  volumeUsages,
+  selectedChartVolume,
+  onSelectChartVolume,
   namespace,
   onOpenResourceByRef,
 }: {
   volumes?: any[];
+  containers?: any[];
+  initContainers?: any[];
+  volumeUsages?: PodVolumeUsage[];
+  selectedChartVolume?: string;
+  onSelectChartVolume?: (volId: string) => void;
   namespace: string;
   onOpenResourceByRef: (kind: string, name: string, namespace?: string) => void;
 }) {
   if (!Array.isArray(volumes) || volumes.length === 0) return null;
+
+  const usageByName = new Map<string, PodVolumeUsage>();
+  for (const u of volumeUsages || []) {
+    if (u && u.name) usageByName.set(u.name, u);
+  }
+
+  const allContainers = [...(initContainers || []), ...(containers || [])];
+  const multiContainer = allContainers.length > 1;
+  const mountsByVol = new Map<string, Array<{ container: string; mountPath: string; readOnly: boolean; subPath?: string }>>();
+  for (const c of allContainers) {
+    const cname = c?.name || "";
+    for (const m of c?.volumeMounts || []) {
+      if (!m?.name || !m?.mountPath) continue;
+      const list = mountsByVol.get(m.name) ?? [];
+      list.push({
+        container: cname,
+        mountPath: m.mountPath,
+        readOnly: Boolean(m.readOnly),
+        subPath: m.subPath,
+      });
+      mountsByVol.set(m.name, list);
+    }
+  }
+
   return (
     <>
-      <DrawerSectionBanner>Volumes</DrawerSectionBanner>
-      {volumes.map((v: any) => {
-        const kindKey = Object.keys(v).find((k) => k !== "name") || "emptyDir";
-        const val = v[kindKey];
-        return (
-          <div key={v.name} className="fl-container-block">
-            <div className="fl-container-title">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M2 20h20v-4H2v4zm2-3h2v2H4v-2zM2 4v4h20V4H2zm4 3H4V5h2v2zm-4 7h20v-4H2v4zm2-3h2v2H4v-2z" />
-              </svg>
-              <span>{v.name}</span>
+      <DrawerSectionBanner>Volume &amp; Mounts</DrawerSectionBanner>
+      <div className="fl-vol-table" role="table" aria-label="Pod volumes and mounts">
+        <div className="fl-vol-row fl-vol-header" role="row">
+          <span role="columnheader">Type</span>
+          <span role="columnheader">Source</span>
+          <span role="columnheader">Destination</span>
+          <span role="columnheader" style={{ textAlign: "right" }}>Size</span>
+          <span role="columnheader" style={{ textAlign: "right" }}>Mode</span>
+        </div>
+        {volumes.map((v: any) => {
+          const kindKey = Object.keys(v).find((k) => k !== "name") || "emptyDir";
+          const val = v[kindKey];
+          const mounts = mountsByVol.get(v.name) ?? [];
+          const usage = usageByName.get(v.name);
+          const isPvc = kindKey === "persistentVolumeClaim" || Boolean(usage?.pvc_name);
+          const canFocusInChart = Boolean(usage && (isPvc || CHARTABLE_POD_VOL_KINDS.has(kindKey)));
+          const isFocused = Boolean(canFocusInChart && selectedChartVolume === v.name);
+
+          let sourceNode: React.ReactNode = <span className="fl-vol-mono">{v.name}</span>;
+          let sourceTitle = v.name;
+          if (kindKey === "persistentVolumeClaim" && val?.claimName) {
+            sourceTitle = `PVC: ${val.claimName} (volume: ${v.name})`;
+            sourceNode = (
+              <span
+                className="fl-link-teal fl-vol-mono"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenResourceByRef("PersistentVolumeClaim", val.claimName, namespace);
+                }}
+              >
+                {val.claimName}
+              </span>
+            );
+          } else if (kindKey === "configMap" && val?.name) {
+            sourceTitle = `ConfigMap: ${val.name} (volume: ${v.name})`;
+            sourceNode = (
+              <span
+                className="fl-link-teal fl-vol-mono"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenResourceByRef("ConfigMap", val.name, namespace);
+                }}
+              >
+                {val.name}
+              </span>
+            );
+          } else if (kindKey === "secret" && val?.secretName) {
+            sourceTitle = `Secret: ${val.secretName} (volume: ${v.name})`;
+            sourceNode = (
+              <span
+                className="fl-link-teal fl-vol-mono"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenResourceByRef("Secret", val.secretName, namespace);
+                }}
+              >
+                {val.secretName}
+              </span>
+            );
+          } else if (kindKey === "hostPath" && val?.path) {
+            sourceTitle = `${v.name}: ${val.path}${val.type ? ` (${val.type})` : ""}`;
+            sourceNode = <span className="fl-vol-mono">{val.path}</span>;
+          } else if (kindKey === "csi" && val?.driver) {
+            sourceTitle = `${v.name} (${val.driver})`;
+            sourceNode = <span className="fl-vol-mono">{v.name}</span>;
+          } else if (kindKey === "emptyDir") {
+            const extra = [val?.medium, val?.sizeLimit ? `limit ${val.sizeLimit}` : ""].filter(Boolean).join(", ");
+            sourceTitle = extra ? `${v.name} (${extra})` : v.name;
+            sourceNode = (
+              <span className="fl-vol-mono">
+                {v.name}
+                {val?.medium ? <span className="fl-drawer-fs-sub">{` (${val.medium})`}</span> : null}
+              </span>
+            );
+          }
+
+          const destPaths = mounts.map((m) =>
+            multiContainer ? `${m.container}:${m.mountPath}` : m.mountPath,
+          );
+          const uniqueModes = Array.from(new Set(mounts.map((m) => (m.readOnly ? "ro" : "rw"))));
+          const modeText = uniqueModes.length > 0 ? uniqueModes.join("/") : "—";
+
+          let sizeText = "—";
+          let sizeTip = "Live volume size unavailable";
+          if (usage) {
+            const usedStr = bytesToUnits(usage.used_bytes, 1);
+            if (isPvc && usage.capacity_bytes > 0) {
+              const capStr = bytesToUnits(usage.capacity_bytes, 1);
+              const pct = (usage.used_bytes / usage.capacity_bytes) * 100;
+              sizeText = `${usedStr} / ${capStr}`;
+              sizeTip = `${v.name}: ${pct.toFixed(1)}% (${usedStr} / ${capStr})`;
+            } else {
+              sizeText = usedStr;
+              sizeTip =
+                usage.capacity_bytes > 0
+                  ? `${v.name}: ${usedStr} used (backing filesystem: ${bytesToUnits(usage.capacity_bytes, 1)})`
+                  : `${v.name}: ${usedStr} used`;
+            }
+          }
+
+          return (
+            <div
+              key={v.name}
+              role="row"
+              className={`fl-vol-row${canFocusInChart ? " clickable" : ""}${isFocused ? " active" : ""}`}
+              title={canFocusInChart ? `${sizeTip}\nClick to focus in Filesystem chart` : undefined}
+              onClick={
+                canFocusInChart && onSelectChartVolume
+                  ? () => onSelectChartVolume(isFocused ? "all" : v.name)
+                  : undefined
+              }
+            >
+              <span role="cell">
+                <span className="fl-vol-type-badge">{volumeKindShortLabel(kindKey)}</span>
+              </span>
+              <span role="cell" className="fl-vol-cell-ellipsis" title={sourceTitle}>
+                {sourceNode}
+              </span>
+              <span
+                role="cell"
+                className="fl-vol-mono fl-vol-cell-ellipsis"
+                title={destPaths.join("\n") || "Not mounted"}
+              >
+                {destPaths.length > 0 ? destPaths.join(", ") : "—"}
+              </span>
+              <span role="cell" className="fl-vol-mono fl-vol-size" title={sizeTip}>
+                {sizeText}
+              </span>
+              <span role="cell" className="fl-vol-mono fl-vol-mode">
+                {modeText}
+              </span>
             </div>
-            <DrawerRow name="Kind">{kindKey}</DrawerRow>
-            {kindKey === "configMap" && val?.name && (
-              <DrawerRow name="Name">
-                <span className="fl-link-teal" onClick={() => onOpenResourceByRef("ConfigMap", val.name, namespace)}>
-                  {val.name}
-                </span>
-              </DrawerRow>
-            )}
-            {kindKey === "secret" && val?.secretName && (
-              <DrawerRow name="Name">
-                <span className="fl-link-teal" onClick={() => onOpenResourceByRef("Secret", val.secretName, namespace)}>
-                  {val.secretName}
-                </span>
-              </DrawerRow>
-            )}
-            {kindKey === "persistentVolumeClaim" && val?.claimName && (
-              <DrawerRow name="Claim Name">
-                <span
-                  className="fl-link-teal"
-                  onClick={() => onOpenResourceByRef("PersistentVolumeClaim", val.claimName, namespace)}
-                >
-                  {val.claimName}
-                </span>
-              </DrawerRow>
-            )}
-            {kindKey === "hostPath" && val?.path && (
-              <>
-                <DrawerRow name="Path">{val.path}</DrawerRow>
-                {val.type && <DrawerRow name="Type">{val.type}</DrawerRow>}
-              </>
-            )}
-            {kindKey === "emptyDir" && (
-              <>
-                {val?.medium && <DrawerRow name="Medium">{val.medium}</DrawerRow>}
-                {val?.sizeLimit && <DrawerRow name="Size Limit">{val.sizeLimit}</DrawerRow>}
-              </>
-            )}
-            {kindKey === "csi" && val?.driver && <DrawerRow name="Driver">{val.driver}</DrawerRow>}
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
     </>
   );
 }
@@ -1128,6 +1285,9 @@ export function ResourceDetails({
   extraEvents,
   nodeDiskVolumes,
   nodeDiskReason,
+  podVolumeUsages,
+  selectedChartVolume,
+  onSelectChartVolume,
   formatCreatedDetailed,
   formatAgeShort,
   statusClass,
@@ -1346,18 +1506,28 @@ export function ResourceDetails({
                       vol.inodes_total && vol.inodes_total > 0 && vol.inodes_used !== undefined
                         ? (vol.inodes_used / vol.inodes_total) * 100
                         : null;
+                    const isFocused = selectedChartVolume === vol.name;
                     const tip = [
                       `${vol.name}: ${pct.toFixed(1)}% (${usedStr} / ${capStr})`,
                       availStr ? `Available: ${availStr}` : "",
                       inodePct !== null && vol.inodes_total
                         ? `Inodes: ${inodePct.toFixed(1)}% (${(vol.inodes_used ?? 0).toLocaleString()} / ${vol.inodes_total.toLocaleString()})`
                         : "",
+                      onSelectChartVolume ? "Click to focus in Filesystem chart" : "",
                     ]
                       .filter(Boolean)
                       .join("\n");
                     return (
                       <DrawerRow key={`fs-${vol.name}`} name={vol.name}>
-                        <div className="fl-drawer-fs-row" title={tip}>
+                        <div
+                          className={`fl-drawer-fs-row${onSelectChartVolume ? " clickable" : ""}${isFocused ? " active" : ""}`}
+                          title={tip}
+                          onClick={
+                            onSelectChartVolume
+                              ? () => onSelectChartVolume(isFocused ? "all" : vol.name)
+                              : undefined
+                          }
+                        >
                           <LineProgress value={vol.used_bytes} max={vol.capacity_bytes} tooltip={tip} color={barColor} />
                           <div className="fl-drawer-fs-meta">
                             <span>{`${pct.toFixed(1)}% · ${usedStr} / ${capStr}`}</span>
@@ -1564,6 +1734,11 @@ export function ResourceDetails({
           />
           <PodVolumesSection
             volumes={spec.volumes}
+            containers={spec.containers}
+            initContainers={spec.initContainers}
+            volumeUsages={podVolumeUsages}
+            selectedChartVolume={selectedChartVolume}
+            onSelectChartVolume={onSelectChartVolume}
             namespace={selectedResource.namespace}
             onOpenResourceByRef={onOpenResourceByRef}
           />

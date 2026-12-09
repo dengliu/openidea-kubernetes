@@ -1054,8 +1054,13 @@ impl KubernetesPlugin {
         let v: Value = serde_json::from_str(raw).map_err(|e| Error::Invalid(e.to_string()))?;
         let op = v.get("op").and_then(Value::as_str).unwrap_or("");
         let _task = match op {
-            "poll-category" | "poll-watch" | "stop-drawer-watch" | "get-column-layouts"
-            | "save-column-layout" | "fetch-node-metrics" => None,
+            "poll-category"
+            | "poll-watch"
+            | "stop-drawer-watch"
+            | "get-column-layouts"
+            | "save-column-layout"
+            | "fetch-node-metrics"
+            | "fetch-resource-metrics" => None,
             "search-category" => Some(host::begin_task("Kubernetes: Searching cluster…", true)),
             _ => Some(host::begin_task("Kubernetes", false)),
         };
@@ -1236,10 +1241,8 @@ impl KubernetesPlugin {
                     let mut cfg = KubeConfigState::load();
                     cfg.context = c.to_owned();
                     let req_all_ns = v.get("allNamespaces").and_then(Value::as_bool);
-                    let req_namespaces: Option<Vec<String>> = v
-                        .get("namespaces")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
+                    let req_namespaces: Option<Vec<String>> =
+                        v.get("namespaces").and_then(Value::as_array).map(|arr| {
                             arr.iter()
                                 .filter_map(Value::as_str)
                                 .map(str::trim)
@@ -1556,6 +1559,67 @@ impl KubernetesPlugin {
                         }));
                     },
                 );
+            }
+            "fetch-resource-metrics" => {
+                let project = resolve_project(ctx)?;
+                let mut cfg = KubeConfigState::load();
+                self.ensure_catalog_loaded(&project, &mut cfg);
+                if let Some(req_ctx) = v
+                    .get("context")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    && !cfg.context.trim().is_empty()
+                    && req_ctx != cfg.context.trim()
+                {
+                    return Ok(());
+                }
+                let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+                let namespace = v.get("namespace").and_then(Value::as_str).unwrap_or("");
+                let name = v.get("name").and_then(Value::as_str).unwrap_or("");
+                if kind.is_empty() || name.is_empty() {
+                    return Ok(());
+                }
+                let node_name = v.get("nodeName").and_then(Value::as_str).unwrap_or("");
+                let selector = v.get("selector").and_then(Value::as_str).unwrap_or("");
+                let pod_names: Vec<String> = v
+                    .get("podNames")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let include_disk_io = v
+                    .get("includeDiskIo")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let cache_key = Self::node_metrics_cache_key(&cfg);
+                let ctx_name = cfg.context.clone();
+                let cache = self.node_metrics_cache.entry(cache_key).or_default();
+                let sample = kubectl::fetch_resource_metrics_sample(
+                    &project,
+                    &mut self.watches,
+                    &cfg,
+                    cache,
+                    self.snapshot.as_mut(),
+                    kind,
+                    namespace,
+                    name,
+                    node_name,
+                    selector,
+                    &pod_names,
+                    include_disk_io,
+                );
+                Self::send_view_payload(json!({
+                    "op": "resource-metrics-sample",
+                    "context": ctx_name,
+                    "kind": kind,
+                    "namespace": namespace,
+                    "name": name,
+                    "sample": sample,
+                }));
             }
             "search-category" => {
                 let project = resolve_project(ctx)?;
@@ -2512,7 +2576,12 @@ impl KubernetesPlugin {
                         match apply_or_diff_manifest(&project, &cfg, content, "apply") {
                             Ok(out) => {
                                 if let Some(ref mut snap) = self.snapshot {
-                                    fetch_category_into_snapshot(&project, &cfg, snap, &target.kind);
+                                    fetch_category_into_snapshot(
+                                        &project,
+                                        &cfg,
+                                        snap,
+                                        &target.kind,
+                                    );
                                     self.post_snapshot(false);
                                 }
                                 let refreshed = inspect_cluster_resource(
@@ -7097,5 +7166,344 @@ container_fs_usage_bytes{container="",device="/dev/root",id="/",image="",name=""
             assert_eq!(win.disk, "—/247.9Gi");
             assert!(win.disk_reason.contains("nodes/proxy"));
         }
+    }
+
+    #[test]
+    fn parses_rfc3339_kubelet_pod_node_summary_cadvisor_disk_io_and_workload_metrics() {
+        // 1. RFC3339 parser handles UTC Z, fractional ms, and timezone offsets
+        assert_eq!(
+            kubectl::parse_rfc3339_utc_ms("1970-01-01T00:00:10Z"),
+            Some(10_000)
+        );
+        assert_eq!(
+            kubectl::parse_rfc3339_utc_ms("2026-12-09T02:38:09.250Z"),
+            kubectl::parse_rfc3339_utc_ms("2026-12-09T02:38:09Z").map(|ms| ms + 250)
+        );
+        assert_eq!(
+            kubectl::parse_rfc3339_utc_ms("2026-12-08T18:38:09-08:00"),
+            kubectl::parse_rfc3339_utc_ms("2026-12-09T02:38:09Z")
+        );
+
+        // 2. Kubelet stats/summary Pod parser extracts CPU, Memory, Network, FS, rootfs/logs & per-volume sizes
+        let summary_json = r#"{
+            "node": {
+                "cpu": {"time": "2026-12-09T02:38:09Z", "usageNanoCores": 949021092},
+                "memory": {"workingSetBytes": 8689500160},
+                "network": {"time": "2026-12-09T02:38:09Z", "rxBytes": 1476993704630, "txBytes": 1116210909623},
+                "fs": {"availableBytes": 992743579648, "capacityBytes": 1063956480000, "usedBytes": 71196123136}
+            },
+            "pods": [
+                {
+                    "podRef": {"name": "haproxy-0", "namespace": "argocd"},
+                    "cpu": {"time": "2026-12-09T02:38:06Z", "usageNanoCores": 4120793},
+                    "memory": {"workingSetBytes": 115552256},
+                    "network": {"time": "2026-12-09T02:38:18Z", "rxBytes": 339856730279, "txBytes": 350187226388},
+                    "ephemeral-storage": {"usedBytes": 122880, "capacityBytes": 414921494528},
+                    "containers": [
+                        {
+                            "rootfs": {"usedBytes": 28672},
+                            "logs": {"usedBytes": 16384}
+                        }
+                    ],
+                    "volume": [
+                        {"name": "data", "usedBytes": 1073741824, "capacityBytes": 10737418240, "availableBytes": 9663676416, "pvcRef": {"name": "data-haproxy-0"}},
+                        {"name": "config", "usedBytes": 8192, "capacityBytes": 414921494528}
+                    ]
+                }
+            ]
+        }"#;
+        let node_sample =
+            kubectl::parse_kubelet_node_metrics_sample(summary_json.as_bytes(), 1_700_000_000_000)
+                .unwrap();
+        assert!((node_sample.cpu_cores.unwrap() - 0.949021092).abs() < 1e-6);
+        assert_eq!(node_sample.net_rx_bytes, Some(1_476_993_704_630));
+        assert_eq!(node_sample.net_tx_bytes, Some(1_116_210_909_623));
+        assert_eq!(node_sample.fs_used_bytes, Some(71_196_123_136));
+        assert_eq!(node_sample.source, "kubelet");
+
+        let pod_sample = kubectl::parse_kubelet_pod_metrics_sample(
+            summary_json.as_bytes(),
+            "argocd",
+            "haproxy-0",
+            1_700_000_000_000,
+        )
+        .unwrap()
+        .expect("matching pod");
+        assert!((pod_sample.cpu_cores.unwrap() - 0.004120793).abs() < 1e-8);
+        assert_eq!(pod_sample.mem_used_bytes, Some(115_552_256.0));
+        assert_eq!(pod_sample.net_rx_bytes, Some(339_856_730_279));
+        assert_eq!(pod_sample.fs_used_bytes, Some(122_880));
+        assert_eq!(pod_sample.fs_rootfs_bytes, Some(28_672));
+        assert_eq!(pod_sample.fs_logs_bytes, Some(16_384));
+        assert_eq!(pod_sample.volumes.len(), 2);
+        assert_eq!(pod_sample.volumes[0].name, "data");
+        assert_eq!(pod_sample.volumes[0].used_bytes, 1_073_741_824);
+        assert_eq!(
+            pod_sample.volumes[0].pvc_name.as_deref(),
+            Some("data-haproxy-0")
+        );
+
+        // 3. cAdvisor Disk I/O parser sums real block devices for Node and deduplicates container vs pod slice for Pod
+        let cadvisor_io = r#"
+container_fs_reads_bytes_total{container="",device="",id="/",image="",name="",namespace="",pod=""} 999999 1796783879363
+container_fs_reads_bytes_total{container="",device="/dev/nvme0n1",id="/",image="",name="",namespace="",pod=""} 1000 1796783879363
+container_fs_reads_bytes_total{container="",device="/dev/nvme0n2",id="/",image="",name="",namespace="",pod=""} 2500 1796783879363
+container_fs_writes_bytes_total{container="",device="/dev/nvme0n1",id="/",image="",name="",namespace="",pod=""} 4000 1796783879363
+container_fs_writes_bytes_total{container="",device="/dev/nvme0n2",id="/",image="",name="",namespace="",pod=""} 500 1796783879363
+container_fs_reads_bytes_total{container="",device="/dev/nvme0n1",id="/kubepods/pod",image="",name="",namespace="argocd",pod="haproxy-0"} 50000 1796783886326
+container_fs_writes_bytes_total{container="",device="/dev/nvme0n1",id="/kubepods/pod",image="",name="",namespace="argocd",pod="haproxy-0"} 12288 1796783886326
+container_fs_reads_bytes_total{container="haproxy",device="/dev/nvme0n1",id="/kubepods/pod/c1",image="",name="",namespace="argocd",pod="haproxy-0"} 4200 1796783886326
+container_fs_writes_bytes_total{container="haproxy",device="/dev/nvme0n1",id="/kubepods/pod/c1",image="",name="",namespace="argocd",pod="haproxy-0"} 8192 1796783886326
+"#;
+        let node_io = kubectl::parse_cadvisor_disk_io_bytes(cadvisor_io.as_bytes(), None)
+            .unwrap()
+            .expect("node disk io");
+        assert_eq!(node_io, (3500, 4500, Some(1_796_783_879_363)));
+        let pod_io = kubectl::parse_cadvisor_disk_io_bytes(
+            cadvisor_io.as_bytes(),
+            Some(("argocd", "haproxy-0")),
+        )
+        .unwrap()
+        .expect("pod disk io");
+        // Prefers container-level sum over pod slice so bytes are not double-counted
+        assert_eq!(pod_io, (4200, 8192, Some(1_796_783_886_326)));
+
+        // 4. Workload PodMetricsList aggregation respects optional pod_names filter
+        let wl_json = r#"{
+            "kind": "PodMetricsList",
+            "items": [
+                {"metadata": {"name": "api-a"}, "timestamp": "2026-12-09T02:38:00Z", "containers": [{"usage": {"cpu": "150m", "memory": "100Mi"}}]},
+                {"metadata": {"name": "api-b"}, "timestamp": "2026-12-09T02:38:05Z", "containers": [{"usage": {"cpu": "250m", "memory": "200Mi"}}]},
+                {"metadata": {"name": "unrelated-c"}, "timestamp": "2026-12-09T02:38:05Z", "containers": [{"usage": {"cpu": "900m", "memory": "900Mi"}}]}
+            ]
+        }"#;
+        let wl_sample = kubectl::parse_workload_pod_metrics_list_bytes(
+            wl_json.as_bytes(),
+            &["api-a".into(), "api-b".into()],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(wl_sample.pod_count, Some(2));
+        assert!((wl_sample.cpu_cores.unwrap() - 0.4).abs() < 1e-6);
+        assert!((wl_sample.mem_used_bytes.unwrap() - 300.0 * 1024.0 * 1024.0).abs() < 1.0);
+        assert_eq!(wl_sample.source, "metrics-api");
+    }
+
+    #[test]
+    fn fetch_resource_metrics_op_supports_node_pod_workload_and_403_fallback() {
+        use openidea_plugin::HttpResponse;
+        use std::sync::{Arc, Mutex};
+
+        let force_403: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let force_403_cb = force_403.clone();
+
+        let host = install_mock_with_kubectl();
+        host.on_process("kubectl", move |args, _stdin| {
+            let joined = args.join(" ");
+            let stdout = if joined.contains("config view") {
+                KUBECONFIG_JSON.to_owned()
+            } else {
+                String::new()
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout,
+                stderr: String::new(),
+            })
+        });
+
+        host.on_fetch(move |req| {
+            if req.url.contains("/proxy/") && *force_403_cb.lock().unwrap() {
+                return Ok(HttpResponse {
+                    status: 403,
+                    headers: vec![],
+                    body: b"Forbidden".to_vec(),
+                });
+            }
+            if req.url.contains("/nodes/node-a/proxy/stats/summary") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{
+                        "node": {
+                            "cpu": {"time": "2026-12-09T02:38:09Z", "usageNanoCores": 500000000},
+                            "memory": {"workingSetBytes": 4294967296},
+                            "network": {"time": "2026-12-09T02:38:09Z", "rxBytes": 100000, "txBytes": 200000},
+                            "fs": {"capacityBytes": 2129040162816, "usedBytes": 343618883584, "availableBytes": 1785421279232}
+                        },
+                        "pods": [{
+                            "podRef": {"name": "haproxy-0", "namespace": "argocd"},
+                            "cpu": {"time": "2026-12-09T02:38:09Z", "usageNanoCores": 120000000},
+                            "memory": {"workingSetBytes": 134217728},
+                            "network": {"time": "2026-12-09T02:38:09Z", "rxBytes": 50000, "txBytes": 75000},
+                            "ephemeral-storage": {"usedBytes": 1048576, "capacityBytes": 414921494528},
+                            "volume": [{"name": "data", "usedBytes": 2097152, "capacityBytes": 10737418240, "pvcRef": {"name": "data-0"}}]
+                        }]
+                    }"#.to_vec(),
+                });
+            }
+            if req.url.contains("/nodes/node-a/proxy/metrics/cadvisor") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"
+container_fs_limit_bytes{container="",device="/dev/root",id="/",image="",name="",namespace="",pod=""} 2129040162816 1796783879363
+container_fs_usage_bytes{container="",device="/dev/root",id="/",image="",name="",namespace="",pod=""} 343618883584 1796783879363
+container_fs_limit_bytes{container="",device="/dev/md0",id="/",image="",name="",namespace="",pod=""} 15236062969856 1796783879363
+container_fs_usage_bytes{container="",device="/dev/md0",id="/",image="",name="",namespace="",pod=""} 507129606144 1796783879363
+container_fs_reads_bytes_total{container="",device="/dev/nvme0n1",id="/",image="",name="",namespace="",pod=""} 88000 1796783879363
+container_fs_writes_bytes_total{container="",device="/dev/nvme0n1",id="/",image="",name="",namespace="",pod=""} 44000 1796783879363
+"#.to_vec(),
+                });
+            }
+            if req.url.contains("/apis/metrics.k8s.io/v1beta1/namespaces/argocd/pods/haproxy-0") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{"metadata":{"name":"haproxy-0"},"timestamp":"2026-12-09T02:38:10Z","containers":[{"usage":{"cpu":"125m","memory":"128Mi"}}]}"#.to_vec(),
+                });
+            }
+            if req.url.contains("/apis/metrics.k8s.io/v1beta1/namespaces/argocd/pods?labelSelector=") {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{"items":[{"metadata":{"name":"web-1"},"containers":[{"usage":{"cpu":"200m","memory":"256Mi"}}]},{"metadata":{"name":"web-2"},"containers":[{"usage":{"cpu":"300m","memory":"512Mi"}}]}]}"#.to_vec(),
+                });
+            }
+            panic!("unexpected URL: {}", req.url);
+        });
+
+        let mut plugin = KubernetesPlugin::default();
+        plugin
+            .activate(&host.context("dengliu.kubernetes"))
+            .unwrap();
+
+        let install_proxy = |p: &mut KubernetesPlugin, port: u16| {
+            let child = host::start(
+                &host::Command::new("kubectl").args(["proxy", "--port=0"]),
+                None,
+            )
+            .unwrap();
+            p.watches.install_test_proxy("", "prod-east", port, child);
+        };
+
+        // 1. Node with includeDiskIo=true -> receives stats/summary + cAdvisor Disk I/O & multi-volume list
+        install_proxy(&mut plugin, 52101);
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"fetch-resource-metrics","context":"prod-east","kind":"Node","namespace":"","name":"node-a","includeDiskIo":true}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert!(plugin.watches.api_proxy.is_none());
+        let last_node_msg: Value = serde_json::from_str(
+            &host
+                .view_messages()
+                .into_iter()
+                .rev()
+                .find(|(_, raw)| raw.contains("resource-metrics-sample"))
+                .expect("node sample message")
+                .1,
+        )
+        .unwrap();
+        assert_eq!(last_node_msg["sample"]["source"], "kubelet");
+        assert_eq!(last_node_msg["sample"]["disk_read_bytes"], 88000);
+        assert_eq!(last_node_msg["sample"]["disk_write_bytes"], 44000);
+        assert_eq!(
+            last_node_msg["sample"]["disk_volumes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // 2. Pod via kubelet stats/summary -> includes live per-volume sizes
+        install_proxy(&mut plugin, 52102);
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"fetch-resource-metrics","context":"prod-east","kind":"Pod","namespace":"argocd","name":"haproxy-0","nodeName":"node-a","includeDiskIo":false}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        let last_pod_msg: Value = serde_json::from_str(
+            &host
+                .view_messages()
+                .into_iter()
+                .rev()
+                .find(|(_, raw)| raw.contains("haproxy-0"))
+                .expect("pod sample message")
+                .1,
+        )
+        .unwrap();
+        assert_eq!(last_pod_msg["sample"]["source"], "kubelet");
+        assert_eq!(last_pod_msg["sample"]["volumes"][0]["name"], "data");
+        assert_eq!(
+            last_pod_msg["sample"]["volumes"][0]["used_bytes"],
+            2_097_152
+        );
+
+        // 3. Pod fallback on HTTP 403 -> falls back cleanly to single-Pod metrics.k8s.io
+        *force_403.lock().unwrap() = true;
+        install_proxy(&mut plugin, 52103);
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"fetch-resource-metrics","context":"prod-east","kind":"Pod","namespace":"argocd","name":"haproxy-0","nodeName":"node-a","includeDiskIo":false}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        let fallback_pod_msg: Value = serde_json::from_str(
+            &host
+                .view_messages()
+                .into_iter()
+                .rev()
+                .find(|(_, raw)| raw.contains("metrics-api"))
+                .expect("fallback pod sample")
+                .1,
+        )
+        .unwrap();
+        assert_eq!(fallback_pod_msg["sample"]["source"], "metrics-api");
+        assert!(
+            fallback_pod_msg["sample"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("nodes/proxy")
+        );
+
+        // 4. Workload (Deployment) aggregates PodMetrics across labelSelector
+        install_proxy(&mut plugin, 52104);
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"fetch-resource-metrics","context":"prod-east","kind":"Deployment","namespace":"argocd","name":"web","selector":"app=web"}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        let wl_msg: Value = serde_json::from_str(
+            &host
+                .view_messages()
+                .into_iter()
+                .rev()
+                .find(|(_, raw)| raw.contains("\"kind\":\"Deployment\""))
+                .expect("workload sample")
+                .1,
+        )
+        .unwrap();
+        assert_eq!(wl_msg["sample"]["source"], "metrics-api");
+        assert_eq!(wl_msg["sample"]["pod_count"], 2);
     }
 }
