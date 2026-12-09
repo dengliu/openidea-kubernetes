@@ -2,6 +2,20 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { PodTerminal, dispatchPtyEvent } from "./PodTerminal";
 import { autoFitColumnWidths, tableColumns, type ColumnLayout, type TextMeasurer } from "./columns";
 import { ResourceDetails, bytesToUnits, cpuUnitsToNumber, unitsToBytes } from "./ResourceDetails";
+import { ResourceMetricsCharts } from "./ResourceMetricsCharts";
+import {
+  clearResourceMetricsScope,
+  DRAWER_METRICS_POLL_MS,
+  extractResourceLimits,
+  extractWorkloadLabelSelector,
+  pushResourceMetricsSample,
+  resourceMetricsScope,
+  type DiskCardMode,
+  type IoChartMode,
+  type MemoryScaleMode,
+  type MetricsTimeWindow,
+  type ResourceHistoryState,
+} from "./resourceMetrics";
 import type {
   CategoryPageInfo,
   ClusterContextInfo,
@@ -13,6 +27,7 @@ import type {
   NodeDiskVolume,
   NodeMetricPatch,
   RemoteSearchState,
+  ResourceMetricsSample,
   WorkspaceManifest,
 } from "./types";
 
@@ -1772,6 +1787,8 @@ export function App() {
   }>({ topUnavailable: false, nodesProxyForbidden: false, loading: false });
   const snapshotContextRef = useRef<string>("");
   snapshotContextRef.current = snapshot.current_context;
+  const selectedRowKeyRef = useRef<string | null>(null);
+  selectedRowKeyRef.current = selectedRowKey;
   const nodeMetricsInFlightRef = useRef<number>(0);
   const nodeMetricsForceRef = useRef<boolean>(false);
   const nodeMetricsRequestedRef = useRef<Map<string, number>>(new Map());
@@ -1780,7 +1797,19 @@ export function App() {
   const [selectedResourceFallback, setSelectedResourceFallback] = useState<ClusterResource | null>(null);
   const [drawerRawText, setDrawerRawText] = useState<string>("");
   const [yamlDraft, setYamlDraft] = useState<string>("");
-  const [activeMetricTab, setActiveMetricTab] = useState<"CPU" | "Memory" | "Network" | "Filesystem">("CPU");
+  const [resourceMetricsHistory, setResourceMetricsHistory] = useState<ResourceHistoryState>({
+    byScope: {},
+    order: [],
+  });
+  const [metricsTimeWindow, setMetricsTimeWindow] = useState<MetricsTimeWindow>("5m");
+  const [metricsDiskMode, setMetricsDiskMode] = useState<DiskCardMode>("fs");
+  const [metricsIoMode, setMetricsIoMode] = useState<IoChartMode>("rate");
+  const [metricsMemoryScale, setMetricsMemoryScale] = useState<MemoryScaleMode>("auto");
+  const [metricsPaused, setMetricsPaused] = useState<boolean>(false);
+  const [selectedChartVolume, setSelectedChartVolume] = useState<string>("all");
+  const [drawerMetricsLoading, setDrawerMetricsLoading] = useState<boolean>(false);
+  const drawerMetricsInFlightRef = useRef<number>(0);
+  const [drawerMetricsTick, setDrawerMetricsTick] = useState<number>(0);
   const [logContainer, setLogContainer] = useState<string>("");
   const [logPrevious, setLogPrevious] = useState<boolean>(false);
   const [logContainerMenuOpen, setLogContainerMenuOpen] = useState<boolean>(false);
@@ -2117,6 +2146,30 @@ export function App() {
               { id: "save", label: "Save & Apply", icon: "green-checkmark", primary: true, save: true },
             ],
           });
+          return;
+        }
+        if (m.op === "resource-metrics-sample") {
+          const msgCtx = typeof m.context === "string" ? m.context : "";
+          if (msgCtx && snapshotContextRef.current && msgCtx !== snapshotContextRef.current) {
+            return;
+          }
+          const sample = m.sample as ResourceMetricsSample | undefined;
+          const sKind = typeof m.kind === "string" ? m.kind : "";
+          const sNs = typeof m.namespace === "string" ? m.namespace : "";
+          const sName = typeof m.name === "string" ? m.name : "";
+          const isCurrentDrawer = selectedRowKeyRef.current === `${sKind}:${sNs}/${sName}`;
+          if (isCurrentDrawer) {
+            drawerMetricsInFlightRef.current = 0;
+            setDrawerMetricsLoading(false);
+          }
+          if (sample && sKind && sName) {
+            const scope = resourceMetricsScope(msgCtx || snapshotContextRef.current, sKind, sNs, sName);
+            setResourceMetricsHistory((prev) => pushResourceMetricsSample(prev, scope, sample));
+            if (isCurrentDrawer && sKind === "Node" && Array.isArray(sample.disk_volumes) && sample.disk_volumes.length > 0) {
+              setDrawerNodeDiskVolumes(sample.disk_volumes);
+              setDrawerNodeDiskReason("");
+            }
+          }
           return;
         }
         if (m.op === "node-metrics") {
@@ -2471,6 +2524,9 @@ export function App() {
     setDrawerJson(null);
     setDrawerNodeDiskVolumes([]);
     setDrawerNodeDiskReason("");
+    setSelectedChartVolume("all");
+    drawerMetricsInFlightRef.current = 0;
+    setDrawerMetricsLoading(false);
     nodeMetricsInFlightRef.current = 0;
     nodeMetricsForceRef.current = false;
     nodeMetricsRequestedRef.current.clear();
@@ -2960,6 +3016,136 @@ export function App() {
     );
   }, [filteredResources, snapshot.resources, drawerExtraPods, drawerExtraResources, selectedResourceFallback, selectedRowKey]);
   const drawerScope = [snapshot.current_context, selectedResource?.namespace].filter(Boolean).join(" / ");
+
+  const DRAWER_METRICS_KINDS = useMemo(
+    () => new Set(["Pod", "Node", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job"]),
+    [],
+  );
+  const drawerSupportsMetrics = Boolean(selectedResource && DRAWER_METRICS_KINDS.has(selectedResource.kind));
+  const drawerMetricsScopeKey = useMemo(() => {
+    if (!selectedResource || !drawerSupportsMetrics) return "";
+    return resourceMetricsScope(
+      snapshot.current_context,
+      selectedResource.kind,
+      selectedResource.namespace || "",
+      selectedResource.name,
+    );
+  }, [snapshot.current_context, selectedResource, drawerSupportsMetrics]);
+  const drawerMetricsSamples = useMemo(
+    () => (drawerMetricsScopeKey ? (resourceMetricsHistory.byScope[drawerMetricsScopeKey] ?? []) : []),
+    [resourceMetricsHistory.byScope, drawerMetricsScopeKey],
+  );
+  const latestDrawerMetricsSample =
+    drawerMetricsSamples.length > 0 ? drawerMetricsSamples[drawerMetricsSamples.length - 1] : null;
+  const drawerPodNodeName =
+    selectedResource?.kind === "Pod"
+      ? String(drawerJson?.spec?.nodeName || selectedResource.node_name || "")
+      : "";
+  const drawerWorkloadSelector = useMemo(() => {
+    if (!selectedResource || selectedResource.kind === "Pod" || selectedResource.kind === "Node") return "";
+    return extractWorkloadLabelSelector(drawerJson);
+  }, [selectedResource, drawerJson]);
+  const drawerWorkloadPodNamesKey = useMemo(() => {
+    if (!selectedResource || !["ReplicaSet", "Job"].includes(selectedResource.kind)) return "";
+    return drawerExtraPods.map((p) => p.name).join(",");
+  }, [selectedResource, drawerExtraPods]);
+  const drawerResourceLimits = useMemo(
+    () =>
+      selectedResource
+        ? extractResourceLimits(
+            selectedResource.kind,
+            drawerJson,
+            latestDrawerMetricsSample?.pod_count ?? drawerExtraPods.length,
+          )
+        : extractResourceLimits("", null),
+    [selectedResource, drawerJson, latestDrawerMetricsSample?.pod_count, drawerExtraPods.length],
+  );
+
+  // Reset per-resource chart focus when switching the open drawer resource
+  useEffect(() => {
+    setSelectedChartVolume("all");
+    setMetricsPaused(false);
+    drawerMetricsInFlightRef.current = 0;
+  }, [drawerMetricsScopeKey]);
+
+  // Clear in-flight guard when nodeName or workload selector becomes known from drawerJson
+  useEffect(() => {
+    drawerMetricsInFlightRef.current = 0;
+  }, [drawerPodNodeName, drawerWorkloadSelector]);
+
+  // Active 5s live metrics poller while Details Drawer is open in overview mode
+  useEffect(() => {
+    if (
+      !snapshot.connected ||
+      !drawerOpen ||
+      drawerMode !== "overview" ||
+      !drawerSupportsMetrics ||
+      !selectedResource ||
+      metricsPaused
+    ) {
+      return;
+    }
+    const isWorkload = selectedResource.kind !== "Pod" && selectedResource.kind !== "Node";
+    if (isWorkload && !drawerWorkloadSelector) {
+      return;
+    }
+    const ctx = snapshot.current_context;
+    const kind = selectedResource.kind;
+    const ns = selectedResource.namespace || "";
+    const name = selectedResource.name;
+    const podNames = drawerWorkloadPodNamesKey ? drawerWorkloadPodNamesKey.split(",") : [];
+    const includeDiskIo = (kind === "Pod" || kind === "Node") && metricsDiskMode === "io";
+
+    let alive = true;
+    let timerId: number | undefined;
+
+    const sendSampleRequest = () => {
+      if (!alive || !isPluginWindowActive(document)) return;
+      const now = Date.now();
+      if (drawerMetricsInFlightRef.current > 0 && now - drawerMetricsInFlightRef.current < 8_000) {
+        return;
+      }
+      drawerMetricsInFlightRef.current = now;
+      if (drawerMetricsSamples.length === 0) {
+        setDrawerMetricsLoading(true);
+      }
+      sendToBackend({
+        op: "fetch-resource-metrics",
+        context: ctx,
+        kind,
+        namespace: ns,
+        name,
+        nodeName: drawerPodNodeName,
+        selector: drawerWorkloadSelector,
+        podNames,
+        includeDiskIo,
+      });
+    };
+
+    // Immediate sample on open / resource change / Disk I/O toggle, then every 5s
+    sendSampleRequest();
+    timerId = window.setInterval(sendSampleRequest, DRAWER_METRICS_POLL_MS);
+
+    return () => {
+      alive = false;
+      if (timerId !== undefined) window.clearInterval(timerId);
+    };
+  }, [
+    snapshot.connected,
+    snapshot.current_context,
+    drawerOpen,
+    drawerMode,
+    drawerSupportsMetrics,
+    selectedResource?.kind,
+    selectedResource?.namespace,
+    selectedResource?.name,
+    drawerPodNodeName,
+    drawerWorkloadSelector,
+    drawerWorkloadPodNamesKey,
+    metricsDiskMode,
+    metricsPaused,
+    drawerMetricsTick,
+  ]);
 
   const selectedCheckedResources = useMemo(
     () => filteredResources.filter((r) => Boolean(checkedRows[`${r.kind}:${r.namespace}/${r.name}`])),
@@ -6634,38 +6820,39 @@ export function App() {
                 {drawerRawText}
               </pre>
             ) : (
-              /* Structured Freelens Properties Drawer (Screenshot 2) */
+              /* Structured Freelens Properties Drawer */
               <div className="fl-drawer-body">
-                {["Pod", "Node", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job"].includes(
-                  selectedResource.kind,
-                ) && (
-                  <div className="fl-metrics-box">
-                    <select className="fl-ns-select" style={{ width: "100%", height: 30 }}>
-                      <option>1 hour</option>
-                      <option>6 hours</option>
-                      <option>24 hours</option>
-                    </select>
-                    <div className="fl-metrics-tabs">
-                      {(["CPU", "Memory", "Network", "Filesystem"] as const).map((t) => (
-                        <div
-                          key={t}
-                          className={`fl-metrics-tab ${activeMetricTab === t ? "active" : ""}`}
-                          onClick={() => setActiveMetricTab(t)}
-                        >
-                          {t}
-                        </div>
-                      ))}
-                    </div>
-                    <div className="fl-metrics-empty">
-                      {selectedResource.cpu || selectedResource.memory || selectedResource.disk
-                        ? `Live usage — CPU: ${selectedResource.cpu || "N/A"} cores • Memory: ${selectedResource.memory || "N/A"}${
-                            selectedResource.kind === "Node" && selectedResource.disk
-                              ? ` • Disk: ${selectedResource.disk}`
-                              : ""
-                          }`
-                        : "ⓘ Metrics not available at the moment"}
-                    </div>
-                  </div>
+                {drawerSupportsMetrics && (
+                  <ResourceMetricsCharts
+                    kind={selectedResource.kind}
+                    drawerJson={drawerJson}
+                    samples={drawerMetricsSamples}
+                    loading={drawerMetricsLoading}
+                    paused={metricsPaused}
+                    timeWindow={metricsTimeWindow}
+                    diskMode={metricsDiskMode}
+                    selectedVolume={selectedChartVolume}
+                    ioMode={metricsIoMode}
+                    memoryScale={metricsMemoryScale}
+                    limits={drawerResourceLimits}
+                    onTimeWindowChange={setMetricsTimeWindow}
+                    onDiskModeChange={(next) => {
+                      setMetricsDiskMode(next);
+                      drawerMetricsInFlightRef.current = 0;
+                      setDrawerMetricsTick((n) => (n + 1) % 1_000_000);
+                    }}
+                    onSelectVolume={setSelectedChartVolume}
+                    onIoModeChange={setMetricsIoMode}
+                    onMemoryScaleChange={setMetricsMemoryScale}
+                    onTogglePause={() => setMetricsPaused((p) => !p)}
+                    onClear={() => {
+                      if (drawerMetricsScopeKey) {
+                        setResourceMetricsHistory((prev) =>
+                          clearResourceMetricsScope(prev, drawerMetricsScopeKey),
+                        );
+                      }
+                    }}
+                  />
                 )}
 
                 <ResourceDetails
@@ -6678,6 +6865,12 @@ export function App() {
                   extraEvents={drawerExtraEvents}
                   nodeDiskVolumes={drawerNodeDiskVolumes}
                   nodeDiskReason={drawerNodeDiskReason}
+                  podVolumeUsages={latestDrawerMetricsSample?.volumes}
+                  selectedChartVolume={selectedChartVolume}
+                  onSelectChartVolume={(volId) => {
+                    setMetricsDiskMode("fs");
+                    setSelectedChartVolume(volId);
+                  }}
                   formatCreatedDetailed={formatCreatedDetailed}
                   formatAgeShort={formatCompactAge}
                   statusClass={statusClass}

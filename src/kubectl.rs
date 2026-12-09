@@ -11131,3 +11131,1220 @@ pub fn fetch_single_node_disk_for_drawer(
     }
     (Vec::new(), String::new())
 }
+
+/// Live filesystem usage for one mounted volume inside a Pod (from kubelet `/stats/summary`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodVolumeUsage {
+    pub name: String,
+    pub used_bytes: u64,
+    pub capacity_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pvc_name: Option<String>,
+}
+
+/// Single live telemetry sample for the Details Drawer 2×2 Resource Usage charts
+/// (Node, Pod, or Workload).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResourceMetricsSample {
+    pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_sample_time_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_used_bytes: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_capacity_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_rootfs_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_logs_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_write_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_io_time_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_rx_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_tx_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_sample_time_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<PodVolumeUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_volumes: Vec<NodeDiskVolume>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Converts a civil Gregorian date (`y`, `m` 1..=12, `d` 1..=31) to days since 1970-01-01.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Parses an RFC3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)(Z|±HH:MM)`) into Unix milliseconds.
+pub fn parse_rfc3339_utc_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    if s.as_bytes().get(4) != Some(&b'-') || s.as_bytes().get(7) != Some(&b'-') {
+        return None;
+    }
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let sep = *s.as_bytes().get(10)?;
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
+    let mut rest = &s[19..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let frac = &after_dot[..digits_len];
+        let mut scale = 100;
+        for b in frac.bytes().take(3) {
+            millis += i64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        rest = &after_dot[digits_len..];
+    }
+    let offset_secs: i64 = if rest.eq_ignore_ascii_case("z") {
+        0
+    } else if rest.len() >= 6 && (rest.starts_with('+') || rest.starts_with('-')) {
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let oh: i64 = rest.get(1..3)?.parse().ok()?;
+        let om: i64 = rest.get(4..6)?.parse().ok()?;
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day);
+    let total_secs = days * 86_400 + hour * 3600 + min * 60 + sec - offset_secs;
+    if total_secs < 0 {
+        return None;
+    }
+    Some((total_secs as u64) * 1000 + (millis as u64))
+}
+
+#[derive(Deserialize)]
+struct RawFullStatsSummaryDoc {
+    #[serde(default)]
+    node: Option<RawFullStatsNode>,
+    #[serde(default)]
+    pods: Vec<RawFullStatsPod>,
+}
+
+#[derive(Deserialize)]
+struct RawFullStatsNode {
+    #[serde(default)]
+    cpu: Option<RawTimedCpu>,
+    #[serde(default)]
+    memory: Option<RawStatsSummaryMemory>,
+    #[serde(default)]
+    network: Option<RawStatsNetwork>,
+    #[serde(default)]
+    fs: Option<RawStatsSummaryFs>,
+    #[serde(default)]
+    runtime: Option<RawStatsSummaryRuntime>,
+}
+
+#[derive(Deserialize)]
+struct RawTimedCpu {
+    #[serde(default)]
+    time: Option<String>,
+    #[serde(default, rename = "usageNanoCores")]
+    usage_nano_cores: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RawStatsNetwork {
+    #[serde(default)]
+    time: Option<String>,
+    #[serde(default, rename = "rxBytes")]
+    rx_bytes: Option<u64>,
+    #[serde(default, rename = "txBytes")]
+    tx_bytes: Option<u64>,
+    #[serde(default)]
+    interfaces: Vec<RawStatsNetIface>,
+}
+
+#[derive(Deserialize)]
+struct RawStatsNetIface {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "rxBytes")]
+    rx_bytes: Option<u64>,
+    #[serde(default, rename = "txBytes")]
+    tx_bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RawFullStatsPod {
+    #[serde(default, rename = "podRef")]
+    pod_ref: Option<RawStatsPodRef>,
+    #[serde(default)]
+    cpu: Option<RawTimedCpu>,
+    #[serde(default)]
+    memory: Option<RawStatsSummaryMemory>,
+    #[serde(default)]
+    network: Option<RawStatsNetwork>,
+    #[serde(default, rename = "ephemeral-storage")]
+    ephemeral_storage: Option<RawStatsSummaryFs>,
+    #[serde(default)]
+    containers: Vec<RawFullStatsContainer>,
+    #[serde(default)]
+    volume: Vec<RawStatsVolume>,
+}
+
+#[derive(Deserialize)]
+struct RawStatsPodRef {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    namespace: String,
+}
+
+#[derive(Deserialize)]
+struct RawFullStatsContainer {
+    #[serde(default)]
+    cpu: Option<RawTimedCpu>,
+    #[serde(default)]
+    memory: Option<RawStatsSummaryMemory>,
+    #[serde(default)]
+    rootfs: Option<RawStatsSummaryFs>,
+    #[serde(default)]
+    logs: Option<RawStatsSummaryFs>,
+}
+
+#[derive(Deserialize)]
+struct RawStatsVolume {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "availableBytes")]
+    available_bytes: Option<u64>,
+    #[serde(default, rename = "capacityBytes")]
+    capacity_bytes: Option<u64>,
+    #[serde(default, rename = "usedBytes")]
+    used_bytes: Option<u64>,
+    #[serde(default, rename = "pvcRef")]
+    pvc_ref: Option<RawStatsPvcRef>,
+}
+
+#[derive(Deserialize)]
+struct RawStatsPvcRef {
+    #[serde(default)]
+    name: String,
+}
+
+fn extract_network_totals(net: &RawStatsNetwork) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let ts = net.time.as_deref().and_then(parse_rfc3339_utc_ms);
+    if net.rx_bytes.is_some() || net.tx_bytes.is_some() {
+        return (
+            Some(net.rx_bytes.unwrap_or(0)),
+            Some(net.tx_bytes.unwrap_or(0)),
+            ts,
+        );
+    }
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    let mut found = false;
+    for iface in &net.interfaces {
+        let lower = iface.name.to_ascii_lowercase();
+        if lower == "lo"
+            || lower.starts_with("veth")
+            || lower.starts_with("lxc")
+            || lower.starts_with("cilium_")
+            || lower.starts_with("docker")
+            || lower.starts_with("cbr")
+            || lower.starts_with("flannel")
+            || lower.starts_with("cali")
+        {
+            continue;
+        }
+        rx = rx.saturating_add(iface.rx_bytes.unwrap_or(0));
+        tx = tx.saturating_add(iface.tx_bytes.unwrap_or(0));
+        found = true;
+    }
+    if found {
+        (Some(rx), Some(tx), ts)
+    } else {
+        (None, None, ts)
+    }
+}
+
+fn collect_dedup_summary_volumes(
+    fs: Option<RawStatsSummaryFs>,
+    runtime: Option<RawStatsSummaryRuntime>,
+) -> Vec<NodeDiskVolume> {
+    let (image_fs, container_fs) = match runtime {
+        Some(rt) => (rt.image_fs, rt.container_fs),
+        None => (None, None),
+    };
+    let candidates: [(&str, Option<RawStatsSummaryFs>); 3] = [
+        ("nodefs", fs),
+        ("imagefs", image_fs),
+        ("containerfs", container_fs),
+    ];
+    let mut volumes: Vec<NodeDiskVolume> = Vec::new();
+    for (label, maybe_fs) in candidates {
+        let Some(fs) = maybe_fs else {
+            continue;
+        };
+        let cap = fs.capacity_bytes.unwrap_or(0);
+        if cap == 0 {
+            continue;
+        }
+        let used = fs
+            .used_bytes
+            .unwrap_or_else(|| cap.saturating_sub(fs.available_bytes.unwrap_or(0)));
+        let inodes_total = fs.inodes.filter(|&t| t > 0);
+        let inodes_used = fs
+            .inodes_used
+            .or_else(|| match (inodes_total, fs.inodes_free) {
+                (Some(tot), Some(free)) => Some(tot.saturating_sub(free)),
+                _ => None,
+            });
+        let is_duplicate = volumes.iter().any(|existing| {
+            if existing.capacity_bytes != cap {
+                return false;
+            }
+            if let (Some(et), Some(nt)) = (existing.inodes_total, inodes_total)
+                && et == nt
+            {
+                return true;
+            }
+            if let (Some(ea), Some(na)) = (existing.available_bytes, fs.available_bytes) {
+                let diff = ea.abs_diff(na);
+                return diff <= (cap / 100).max(16 * 1024 * 1024);
+            }
+            true
+        });
+        if is_duplicate {
+            continue;
+        }
+        volumes.push(NodeDiskVolume {
+            name: label.to_owned(),
+            used_bytes: used,
+            capacity_bytes: cap,
+            available_bytes: fs.available_bytes,
+            inodes_used,
+            inodes_total,
+        });
+    }
+    sort_node_disk_volumes(&mut volumes);
+    volumes
+}
+
+fn decode_full_stats_summary(raw_bytes: &[u8]) -> Result<RawFullStatsSummaryDoc, String> {
+    if raw_bytes.starts_with(&[0x1f, 0x8b]) {
+        let gz = flate2::read::GzDecoder::new(raw_bytes).take(32 * 1024 * 1024);
+        let reader = BufReader::with_capacity(32 * 1024, gz);
+        serde_json::from_reader(reader).map_err(|e| e.to_string())
+    } else {
+        serde_json::from_slice(raw_bytes).map_err(|e| e.to_string())
+    }
+}
+
+/// Parses kubelet `/stats/summary` for a single **Node** into a `ResourceMetricsSample`.
+pub fn parse_kubelet_node_metrics_sample(
+    raw_bytes: &[u8],
+    timestamp_ms: u64,
+) -> Result<ResourceMetricsSample, String> {
+    let doc = decode_full_stats_summary(raw_bytes)?;
+    let Some(node) = doc.node else {
+        return Err("missing node stats in kubelet summary".into());
+    };
+    let cpu_sample_time_ms = node
+        .cpu
+        .as_ref()
+        .and_then(|c| c.time.as_deref())
+        .and_then(parse_rfc3339_utc_ms);
+    let cpu_cores = node
+        .cpu
+        .and_then(|c| c.usage_nano_cores)
+        .map(|n| n as f64 / 1_000_000_000.0);
+    let mem_used_bytes = node
+        .memory
+        .and_then(|m| m.working_set_bytes.or(m.usage_bytes))
+        .map(|b| b as f64);
+    let (net_rx_bytes, net_tx_bytes, net_sample_time_ms) = node
+        .network
+        .as_ref()
+        .map(extract_network_totals)
+        .unwrap_or((None, None, None));
+    let disk_volumes = collect_dedup_summary_volumes(node.fs, node.runtime);
+    let (fs_used_bytes, fs_capacity_bytes, fs_label) = match disk_volumes.first() {
+        Some(v) => (
+            Some(v.used_bytes),
+            Some(v.capacity_bytes),
+            Some(v.name.clone()),
+        ),
+        None => (None, None, None),
+    };
+    Ok(ResourceMetricsSample {
+        timestamp_ms,
+        cpu_cores,
+        cpu_sample_time_ms,
+        mem_used_bytes,
+        fs_used_bytes,
+        fs_capacity_bytes,
+        fs_label,
+        net_rx_bytes,
+        net_tx_bytes,
+        net_sample_time_ms,
+        disk_volumes,
+        source: "kubelet".into(),
+        ..Default::default()
+    })
+}
+
+/// Parses kubelet `/stats/summary` for a single **Pod** (`namespace`/`name`) into a
+/// `ResourceMetricsSample` including live per-volume sizes (`volumes`).
+pub fn parse_kubelet_pod_metrics_sample(
+    raw_bytes: &[u8],
+    namespace: &str,
+    name: &str,
+    timestamp_ms: u64,
+) -> Result<Option<ResourceMetricsSample>, String> {
+    let doc = decode_full_stats_summary(raw_bytes)?;
+    let Some(pod) = doc.pods.into_iter().find(|p| {
+        p.pod_ref
+            .as_ref()
+            .is_some_and(|r| r.name == name && (namespace.is_empty() || r.namespace == namespace))
+    }) else {
+        return Ok(None);
+    };
+
+    let mut cpu_sample_time_ms = pod
+        .cpu
+        .as_ref()
+        .and_then(|c| c.time.as_deref())
+        .and_then(parse_rfc3339_utc_ms);
+    let cpu_cores = pod
+        .cpu
+        .and_then(|c| c.usage_nano_cores)
+        .map(|n| n as f64 / 1_000_000_000.0)
+        .or_else(|| {
+            let mut sum = 0u64;
+            let mut any = false;
+            for c in &pod.containers {
+                if let Some(ref cpu) = c.cpu {
+                    if cpu_sample_time_ms.is_none() {
+                        cpu_sample_time_ms = cpu.time.as_deref().and_then(parse_rfc3339_utc_ms);
+                    }
+                    if let Some(n) = cpu.usage_nano_cores {
+                        sum = sum.saturating_add(n);
+                        any = true;
+                    }
+                }
+            }
+            any.then_some(sum as f64 / 1_000_000_000.0)
+        });
+
+    let mem_used_bytes = pod
+        .memory
+        .and_then(|m| m.working_set_bytes.or(m.usage_bytes))
+        .map(|b| b as f64)
+        .or_else(|| {
+            let mut sum = 0u64;
+            let mut any = false;
+            for c in &pod.containers {
+                if let Some(b) = c
+                    .memory
+                    .as_ref()
+                    .and_then(|m| m.working_set_bytes.or(m.usage_bytes))
+                {
+                    sum = sum.saturating_add(b);
+                    any = true;
+                }
+            }
+            any.then_some(sum as f64)
+        });
+
+    let (net_rx_bytes, net_tx_bytes, net_sample_time_ms) = pod
+        .network
+        .as_ref()
+        .map(extract_network_totals)
+        .unwrap_or((None, None, None));
+
+    let mut rootfs_sum = 0u64;
+    let mut has_rootfs = false;
+    let mut logs_sum = 0u64;
+    let mut has_logs = false;
+    for c in &pod.containers {
+        if let Some(u) = c.rootfs.as_ref().and_then(|f| f.used_bytes) {
+            rootfs_sum = rootfs_sum.saturating_add(u);
+            has_rootfs = true;
+        }
+        if let Some(u) = c.logs.as_ref().and_then(|f| f.used_bytes) {
+            logs_sum = logs_sum.saturating_add(u);
+            has_logs = true;
+        }
+    }
+
+    let (fs_used_bytes, fs_capacity_bytes) = if let Some(ref eph) = pod.ephemeral_storage {
+        (eph.used_bytes, eph.capacity_bytes)
+    } else if has_rootfs || has_logs {
+        (Some(rootfs_sum.saturating_add(logs_sum)), None)
+    } else {
+        (None, None)
+    };
+
+    let volumes: Vec<PodVolumeUsage> = pod
+        .volume
+        .into_iter()
+        .filter(|v| !v.name.is_empty())
+        .map(|v| PodVolumeUsage {
+            name: v.name,
+            used_bytes: v.used_bytes.unwrap_or(0),
+            capacity_bytes: v.capacity_bytes.unwrap_or(0),
+            available_bytes: v.available_bytes,
+            pvc_name: v.pvc_ref.map(|r| r.name).filter(|s| !s.is_empty()),
+        })
+        .collect();
+
+    Ok(Some(ResourceMetricsSample {
+        timestamp_ms,
+        cpu_cores,
+        cpu_sample_time_ms,
+        mem_used_bytes,
+        fs_used_bytes,
+        fs_capacity_bytes,
+        fs_label: Some("ephemeral-storage".into()),
+        fs_rootfs_bytes: has_rootfs.then_some(rootfs_sum),
+        fs_logs_bytes: has_logs.then_some(logs_sum),
+        net_rx_bytes,
+        net_tx_bytes,
+        net_sample_time_ms,
+        volumes,
+        source: "kubelet".into(),
+        ..Default::default()
+    }))
+}
+
+/// Parses label key/value pairs inside a single Prometheus text line `{...}`.
+fn parse_prom_labels(labels_str: &str) -> Vec<(&str, String)> {
+    let bytes = labels_str.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+            i += 1;
+        }
+        let key = labels_str[key_start..i].trim();
+        if i >= bytes.len() || bytes[i] != b'=' {
+            break;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            break;
+        }
+        i += 1;
+        let mut val = String::new();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => {
+                    i += 1;
+                    match bytes[i] {
+                        b'n' => val.push('\n'),
+                        b't' => val.push('\t'),
+                        b'r' => val.push('\r'),
+                        other => val.push(other as char),
+                    }
+                    i += 1;
+                }
+                b'"' => {
+                    i += 1;
+                    break;
+                }
+                b => {
+                    val.push(b as char);
+                    i += 1;
+                }
+            }
+        }
+        out.push((key, val));
+    }
+    out
+}
+
+/// Streaming-parses raw or gzipped kubelet `/metrics/cadvisor` for cumulative Disk I/O bytes
+/// (`container_fs_reads_bytes_total` & `container_fs_writes_bytes_total`) on either the host
+/// (`pod_filter == None`) or a specific Pod (`pod_filter == Some((ns, pod))`), returning
+/// `(read_bytes, write_bytes, sample_ts_ms)`.
+pub fn parse_cadvisor_disk_io_bytes(
+    raw_bytes: &[u8],
+    pod_filter: Option<(&str, &str)>,
+) -> Result<Option<(u64, u64, Option<u64>)>, String> {
+    use std::io::BufRead as _;
+
+    let mut host_dev_reads = 0u64;
+    let mut host_dev_writes = 0u64;
+    let mut host_dev_seen = false;
+    let mut host_empty_reads = 0u64;
+    let mut host_empty_writes = 0u64;
+    let mut host_empty_seen = false;
+
+    let mut ctr_reads = 0u64;
+    let mut ctr_writes = 0u64;
+    let mut ctr_seen = false;
+    let mut pod_slice_reads = 0u64;
+    let mut pod_slice_writes = 0u64;
+    let mut pod_slice_seen = false;
+
+    let mut sample_ts_ms: Option<u64> = None;
+
+    let mut process_line = |line: &str| {
+        let is_read = if line.starts_with("container_fs_reads_bytes_total{") {
+            true
+        } else if line.starts_with("container_fs_writes_bytes_total{") {
+            false
+        } else {
+            return;
+        };
+        if let Some((_, pod)) = pod_filter {
+            if !line.contains(pod) {
+                return;
+            }
+        } else if !line.contains("id=\"/\"") {
+            return;
+        }
+        let Some(open) = line.find('{') else {
+            return;
+        };
+        let rest = &line[open + 1..];
+        let mut close_rel = None;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for (idx, b) in rest.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                b'\\' if in_quotes => escaped = true,
+                b'"' => in_quotes = !in_quotes,
+                b'}' if !in_quotes => {
+                    close_rel = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(close_rel) = close_rel else {
+            return;
+        };
+        let labels = parse_prom_labels(&rest[..close_rel]);
+        let mut tail_parts = rest[close_rel + 1..].split_whitespace();
+        let Ok(val_f) = tail_parts.next().unwrap_or("").parse::<f64>() else {
+            return;
+        };
+        if !val_f.is_finite() || val_f < 0.0 {
+            return;
+        }
+        let val = val_f.round() as u64;
+        let ts_ms = tail_parts.next().and_then(|t| t.parse::<u64>().ok());
+
+        let get_lbl = |k: &str| -> &str {
+            labels
+                .iter()
+                .find(|(lk, _)| *lk == k)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("")
+        };
+
+        if let Some((want_ns, want_pod)) = pod_filter {
+            let ns = get_lbl("namespace");
+            let pod = get_lbl("pod");
+            if pod != want_pod || (!want_ns.is_empty() && ns != want_ns) {
+                return;
+            }
+            let device = get_lbl("device");
+            if !device.is_empty() && !is_real_local_disk_device(device) {
+                return;
+            }
+            let container = get_lbl("container");
+            if !container.is_empty() && container != "POD" {
+                ctr_seen = true;
+                if is_read {
+                    ctr_reads = ctr_reads.saturating_add(val);
+                } else {
+                    ctr_writes = ctr_writes.saturating_add(val);
+                }
+            } else if container.is_empty() {
+                pod_slice_seen = true;
+                if is_read {
+                    pod_slice_reads = pod_slice_reads.saturating_add(val);
+                } else {
+                    pod_slice_writes = pod_slice_writes.saturating_add(val);
+                }
+            }
+            if let Some(t) = ts_ms {
+                sample_ts_ms = Some(sample_ts_ms.map_or(t, |cur| cur.max(t)));
+            }
+        } else {
+            if get_lbl("id") != "/"
+                || !get_lbl("pod").is_empty()
+                || !get_lbl("container").is_empty()
+            {
+                return;
+            }
+            let device = get_lbl("device");
+            if device.is_empty() {
+                host_empty_seen = true;
+                if is_read {
+                    host_empty_reads = host_empty_reads.saturating_add(val);
+                } else {
+                    host_empty_writes = host_empty_writes.saturating_add(val);
+                }
+            } else if is_real_local_disk_device(device) {
+                host_dev_seen = true;
+                if is_read {
+                    host_dev_reads = host_dev_reads.saturating_add(val);
+                } else {
+                    host_dev_writes = host_dev_writes.saturating_add(val);
+                }
+            } else {
+                return;
+            }
+            if let Some(t) = ts_ms {
+                sample_ts_ms = Some(sample_ts_ms.map_or(t, |cur| cur.max(t)));
+            }
+        }
+    };
+
+    let mut line_buf = String::new();
+    if raw_bytes.starts_with(&[0x1f, 0x8b]) {
+        let gz = flate2::read::GzDecoder::new(raw_bytes).take(64 * 1024 * 1024);
+        let mut reader = BufReader::with_capacity(64 * 1024, gz);
+        loop {
+            line_buf.clear();
+            match reader.read_line(&mut line_buf) {
+                Ok(0) => break,
+                Ok(_) => process_line(&line_buf),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    } else {
+        let mut reader = BufReader::new(raw_bytes);
+        loop {
+            line_buf.clear();
+            match reader.read_line(&mut line_buf) {
+                Ok(0) => break,
+                Ok(_) => process_line(&line_buf),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+
+    if pod_filter.is_some() {
+        if ctr_seen {
+            Ok(Some((ctr_reads, ctr_writes, sample_ts_ms)))
+        } else if pod_slice_seen {
+            Ok(Some((pod_slice_reads, pod_slice_writes, sample_ts_ms)))
+        } else {
+            Ok(None)
+        }
+    } else if host_dev_seen {
+        Ok(Some((host_dev_reads, host_dev_writes, sample_ts_ms)))
+    } else if host_empty_seen {
+        Ok(Some((host_empty_reads, host_empty_writes, sample_ts_ms)))
+    } else {
+        Ok(None)
+    }
+}
+
+#[derive(Deserialize)]
+struct RawSinglePodMetrics {
+    #[serde(default)]
+    metadata: RawNodeMetricsMeta,
+    #[serde(default)]
+    timestamp: Option<String>,
+    #[serde(default)]
+    containers: Vec<RawPodMetricsContainer>,
+}
+
+#[derive(Deserialize)]
+struct RawPodMetricsContainer {
+    #[serde(default)]
+    usage: RawNodeMetricsUsage,
+}
+
+#[derive(Deserialize)]
+struct RawPodMetricsList {
+    #[serde(default)]
+    items: Vec<RawSinglePodMetrics>,
+}
+
+fn sum_pod_metrics_item(item: &RawSinglePodMetrics) -> (f64, f64, Option<u64>) {
+    let mut cpu = 0.0;
+    let mut mem = 0.0;
+    for c in &item.containers {
+        cpu += parse_kube_cores(&c.usage.cpu);
+        mem += parse_kube_bytes(&c.usage.memory);
+    }
+    let ts = item.timestamp.as_deref().and_then(parse_rfc3339_utc_ms);
+    (cpu, mem, ts)
+}
+
+fn decode_json_maybe_gzip<T: serde::de::DeserializeOwned>(raw_bytes: &[u8]) -> Result<T, String> {
+    if raw_bytes.starts_with(&[0x1f, 0x8b]) {
+        let gz = flate2::read::GzDecoder::new(raw_bytes).take(32 * 1024 * 1024);
+        let reader = BufReader::with_capacity(32 * 1024, gz);
+        serde_json::from_reader(reader).map_err(|e| e.to_string())
+    } else {
+        serde_json::from_slice(raw_bytes).map_err(|e| e.to_string())
+    }
+}
+
+/// Parses a single `/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods/{name}` payload.
+pub fn parse_single_pod_metrics_bytes(
+    raw_bytes: &[u8],
+    timestamp_ms: u64,
+    note: String,
+) -> Result<ResourceMetricsSample, String> {
+    let item: RawSinglePodMetrics = decode_json_maybe_gzip(raw_bytes)?;
+    let (cpu, mem, ts) = sum_pod_metrics_item(&item);
+    Ok(ResourceMetricsSample {
+        timestamp_ms,
+        cpu_cores: Some(cpu),
+        cpu_sample_time_ms: ts,
+        mem_used_bytes: Some(mem),
+        source: "metrics-api".into(),
+        note,
+        ..Default::default()
+    })
+}
+
+/// Parses a `/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods?labelSelector=...` payload,
+/// optionally restricting to `pod_names`, and returns the aggregated workload sample.
+pub fn parse_workload_pod_metrics_list_bytes(
+    raw_bytes: &[u8],
+    pod_names: &[String],
+    timestamp_ms: u64,
+) -> Result<ResourceMetricsSample, String> {
+    let list: RawPodMetricsList = decode_json_maybe_gzip(raw_bytes)?;
+    let filter_set: BTreeSet<&str> = pod_names.iter().map(String::as_str).collect();
+    let mut cpu_sum = 0.0;
+    let mut mem_sum = 0.0;
+    let mut pod_count = 0u32;
+    let mut latest_ts: Option<u64> = None;
+
+    for item in &list.items {
+        if !filter_set.is_empty() && !filter_set.contains(item.metadata.name.as_str()) {
+            continue;
+        }
+        let (c, m, ts) = sum_pod_metrics_item(item);
+        cpu_sum += c;
+        mem_sum += m;
+        pod_count += 1;
+        if let Some(t) = ts {
+            latest_ts = Some(latest_ts.map_or(t, |cur| cur.max(t)));
+        }
+    }
+
+    if pod_count == 0 {
+        return Ok(ResourceMetricsSample {
+            timestamp_ms,
+            pod_count: Some(0),
+            source: "unavailable".into(),
+            note: "No running pods reporting metrics".into(),
+            ..Default::default()
+        });
+    }
+
+    Ok(ResourceMetricsSample {
+        timestamp_ms,
+        cpu_cores: Some(cpu_sum),
+        cpu_sample_time_ms: latest_ts,
+        mem_used_bytes: Some(mem_sum),
+        pod_count: Some(pod_count),
+        source: "metrics-api".into(),
+        ..Default::default()
+    })
+}
+
+/// Fetches a single live `ResourceMetricsSample` for an open Details Drawer (`Node`, `Pod`, or
+/// Workload) over an ephemeral `kubectl proxy` tunnel (always stopped before returning).
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_resource_metrics_sample(
+    project: &Project,
+    watches: &mut WatchManager,
+    cfg: &KubeConfigState,
+    cache: &mut ContextNodeMetricsCache,
+    snap: Option<&mut ClusterSnapshot>,
+    kind: &str,
+    namespace: &str,
+    name: &str,
+    node_name: &str,
+    selector: &str,
+    pod_names: &[String],
+    include_disk_io: bool,
+) -> ResourceMetricsSample {
+    let ts_ms = now_unix_ms();
+    let port = watches.ensure_api_proxy(project, cfg);
+
+    let sample = match kind {
+        "Node" => {
+            let mut result: Option<ResourceMetricsSample> = None;
+            let mut fallback_note = String::new();
+            let enc = url_encode_component(name);
+            if !cache.nodes_proxy_forbidden
+                && let Some(p) = port
+            {
+                let summary_uri = format!("/api/v1/nodes/{enc}/proxy/stats/summary");
+                match proxy_fetch_raw_bytes(watches, p, &summary_uri, "application/json", 3_000) {
+                    ProxyRawFetch::Ok(bytes) => {
+                        if let Ok(mut s) = parse_kubelet_node_metrics_sample(&bytes, ts_ms) {
+                            if let Some(cached) = cache.disk_by_node.get(name)
+                                && !cached.volumes.is_empty()
+                                && cached.volumes.len() >= s.disk_volumes.len()
+                            {
+                                s.disk_volumes = cached.volumes.clone();
+                                if let Some(v) = s.disk_volumes.first() {
+                                    s.fs_used_bytes = Some(v.used_bytes);
+                                    s.fs_capacity_bytes = Some(v.capacity_bytes);
+                                    s.fs_label = Some(v.name.clone());
+                                }
+                            }
+                            let is_multi_vol_node = cache
+                                .disk_by_node
+                                .get(name)
+                                .is_some_and(|c| c.volumes.len() > 1);
+                            if (include_disk_io || is_multi_vol_node) && watches.api_proxy.is_some()
+                            {
+                                let cad_uri = format!("/api/v1/nodes/{enc}/proxy/metrics/cadvisor");
+                                if let ProxyRawFetch::Ok(cad_bytes) =
+                                    proxy_fetch_raw_bytes(watches, p, &cad_uri, "text/plain", 3_000)
+                                {
+                                    if include_disk_io
+                                        && let Ok(Some((r, w, io_ts))) =
+                                            parse_cadvisor_disk_io_bytes(&cad_bytes, None)
+                                    {
+                                        s.disk_read_bytes = Some(r);
+                                        s.disk_write_bytes = Some(w);
+                                        s.disk_io_time_ms = io_ts;
+                                    }
+                                    if let Ok(vols) = parse_cadvisor_host_disks_bytes(&cad_bytes)
+                                        && !vols.is_empty()
+                                    {
+                                        if let Some(v) = vols.first() {
+                                            s.fs_used_bytes = Some(v.used_bytes);
+                                            s.fs_capacity_bytes = Some(v.capacity_bytes);
+                                            s.fs_label = Some(v.name.clone());
+                                        }
+                                        s.disk_volumes = vols;
+                                    }
+                                }
+                            }
+                            result = Some(s);
+                        }
+                    }
+                    ProxyRawFetch::Forbidden => {
+                        cache.nodes_proxy_forbidden = true;
+                        fallback_note = "Network & Filesystem require nodes/proxy RBAC".into();
+                    }
+                    ProxyRawFetch::NotFound
+                    | ProxyRawFetch::HttpError(_)
+                    | ProxyRawFetch::TransportError => {
+                        fallback_note = "Kubelet stats/summary unavailable on this node".into();
+                    }
+                }
+            } else if cache.nodes_proxy_forbidden {
+                fallback_note = "Network & Filesystem require nodes/proxy RBAC".into();
+            }
+
+            if result.is_none()
+                && let Some(p) = port
+                && watches.api_proxy.is_some()
+            {
+                let uri = format!("/apis/metrics.k8s.io/v1beta1/nodes/{enc}");
+                if let ProxyRawFetch::Ok(bytes) =
+                    proxy_fetch_raw_bytes(watches, p, &uri, "application/json", 3_000)
+                    && let Ok(item) = decode_json_maybe_gzip::<RawNodeMetricsItem>(&bytes)
+                {
+                    result = Some(ResourceMetricsSample {
+                        timestamp_ms: ts_ms,
+                        cpu_cores: Some(parse_kube_cores(&item.usage.cpu)),
+                        mem_used_bytes: Some(parse_kube_bytes(&item.usage.memory)),
+                        source: "metrics-api".into(),
+                        note: fallback_note.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+
+            result.unwrap_or_else(|| ResourceMetricsSample {
+                timestamp_ms: ts_ms,
+                source: "unavailable".into(),
+                note: if fallback_note.is_empty() {
+                    "Node metrics unavailable".into()
+                } else {
+                    fallback_note
+                },
+                ..Default::default()
+            })
+        }
+        "Pod" => {
+            let mut result: Option<ResourceMetricsSample> = None;
+            let mut fallback_note = String::new();
+            let trimmed_node = node_name.trim();
+            if !trimmed_node.is_empty()
+                && !cache.nodes_proxy_forbidden
+                && let Some(p) = port
+            {
+                let enc_node = url_encode_component(trimmed_node);
+                let summary_uri = format!("/api/v1/nodes/{enc_node}/proxy/stats/summary");
+                match proxy_fetch_raw_bytes(watches, p, &summary_uri, "application/json", 3_000) {
+                    ProxyRawFetch::Ok(bytes) => {
+                        if let Ok(Some(mut s)) =
+                            parse_kubelet_pod_metrics_sample(&bytes, namespace, name, ts_ms)
+                        {
+                            if include_disk_io && watches.api_proxy.is_some() {
+                                let cad_uri =
+                                    format!("/api/v1/nodes/{enc_node}/proxy/metrics/cadvisor");
+                                if let ProxyRawFetch::Ok(cad_bytes) =
+                                    proxy_fetch_raw_bytes(watches, p, &cad_uri, "text/plain", 3_000)
+                                    && let Ok(Some((r, w, io_ts))) = parse_cadvisor_disk_io_bytes(
+                                        &cad_bytes,
+                                        Some((namespace, name)),
+                                    )
+                                {
+                                    s.disk_read_bytes = Some(r);
+                                    s.disk_write_bytes = Some(w);
+                                    s.disk_io_time_ms = io_ts;
+                                }
+                            }
+                            result = Some(s);
+                        }
+                    }
+                    ProxyRawFetch::Forbidden => {
+                        cache.nodes_proxy_forbidden = true;
+                        fallback_note = "Network & Filesystem require nodes/proxy RBAC".into();
+                    }
+                    ProxyRawFetch::NotFound
+                    | ProxyRawFetch::HttpError(_)
+                    | ProxyRawFetch::TransportError => {
+                        fallback_note = "Kubelet stats/summary unavailable".into();
+                    }
+                }
+            } else if cache.nodes_proxy_forbidden {
+                fallback_note = "Network & Filesystem require nodes/proxy RBAC".into();
+            }
+
+            if result.is_none() && !namespace.is_empty() {
+                let enc_ns = url_encode_component(namespace);
+                let enc_name = url_encode_component(name);
+                if let Some(p) = port
+                    && watches.api_proxy.is_some()
+                {
+                    let uri =
+                        format!("/apis/metrics.k8s.io/v1beta1/namespaces/{enc_ns}/pods/{enc_name}");
+                    if let ProxyRawFetch::Ok(bytes) =
+                        proxy_fetch_raw_bytes(watches, p, &uri, "application/json", 3_000)
+                        && let Ok(s) =
+                            parse_single_pod_metrics_bytes(&bytes, ts_ms, fallback_note.clone())
+                    {
+                        result = Some(s);
+                    }
+                }
+                if result.is_none() {
+                    let mut top_args = cfg.target_args(Some(namespace));
+                    top_args.extend([
+                        "top".into(),
+                        "pod".into(),
+                        name.to_owned(),
+                        "--no-headers".into(),
+                    ]);
+                    if let Ok(out) = run_kubectl_timed(project, &top_args, None, Some(3))
+                        && out.status == Some(0)
+                        && let Some(line) = out.stdout.lines().next()
+                    {
+                        let cols: Vec<&str> = line.split_whitespace().collect();
+                        if cols.len() >= 3 {
+                            result = Some(ResourceMetricsSample {
+                                timestamp_ms: ts_ms,
+                                cpu_cores: Some(parse_kube_cores(cols[1])),
+                                mem_used_bytes: Some(parse_kube_bytes(cols[2])),
+                                source: "metrics-api".into(),
+                                note: fallback_note.clone(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+
+            result.unwrap_or_else(|| ResourceMetricsSample {
+                timestamp_ms: ts_ms,
+                source: "unavailable".into(),
+                note: if fallback_note.is_empty() {
+                    "Pod metrics unavailable".into()
+                } else {
+                    fallback_note
+                },
+                ..Default::default()
+            })
+        }
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
+            let mut result: Option<ResourceMetricsSample> = None;
+            let trimmed_sel = selector.trim();
+            if !namespace.is_empty() && !trimmed_sel.is_empty() {
+                let enc_ns = url_encode_component(namespace);
+                let enc_sel = url_encode_component(trimmed_sel);
+                if let Some(p) = port {
+                    let uri = format!(
+                        "/apis/metrics.k8s.io/v1beta1/namespaces/{enc_ns}/pods?labelSelector={enc_sel}"
+                    );
+                    if let ProxyRawFetch::Ok(bytes) =
+                        proxy_fetch_raw_bytes(watches, p, &uri, "application/json", 4_000)
+                        && let Ok(s) =
+                            parse_workload_pod_metrics_list_bytes(&bytes, pod_names, ts_ms)
+                    {
+                        result = Some(s);
+                    }
+                }
+                if result.is_none() {
+                    let mut top_args = cfg.target_args(Some(namespace));
+                    top_args.extend([
+                        "top".into(),
+                        "pods".into(),
+                        "-l".into(),
+                        trimmed_sel.to_owned(),
+                        "--no-headers".into(),
+                    ]);
+                    if let Ok(out) = run_kubectl_timed(project, &top_args, None, Some(4))
+                        && out.status == Some(0)
+                    {
+                        let filter_set: BTreeSet<&str> =
+                            pod_names.iter().map(String::as_str).collect();
+                        let mut cpu_sum = 0.0;
+                        let mut mem_sum = 0.0;
+                        let mut cnt = 0u32;
+                        for line in out.stdout.lines() {
+                            let cols: Vec<&str> = line.split_whitespace().collect();
+                            if cols.len() >= 3 {
+                                if !filter_set.is_empty() && !filter_set.contains(cols[0]) {
+                                    continue;
+                                }
+                                cpu_sum += parse_kube_cores(cols[1]);
+                                mem_sum += parse_kube_bytes(cols[2]);
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 {
+                            result = Some(ResourceMetricsSample {
+                                timestamp_ms: ts_ms,
+                                cpu_cores: Some(cpu_sum),
+                                mem_used_bytes: Some(mem_sum),
+                                pod_count: Some(cnt),
+                                source: "metrics-api".into(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+            result.unwrap_or_else(|| ResourceMetricsSample {
+                timestamp_ms: ts_ms,
+                source: "unavailable".into(),
+                note: "Workload pod metrics unavailable".into(),
+                ..Default::default()
+            })
+        }
+        _ => ResourceMetricsSample {
+            timestamp_ms: ts_ms,
+            source: "unavailable".into(),
+            ..Default::default()
+        },
+    };
+
+    // Always tear down ephemeral `kubectl proxy` so no OIDC/PIM token lingers idle.
+    watches.stop_proxy();
+
+    // Opportunistically refresh the snapshot row so table columns stay fresh alongside the drawer.
+    if let Some(snap) = snap {
+        if kind == "Node"
+            && let Some(r) = snap
+                .resources
+                .iter_mut()
+                .find(|r| r.kind == "Node" && r.name == name)
+        {
+            if let Some(c) = sample.cpu_cores {
+                r.cpu = replace_metric_numerator(&r.cpu, &format!("{c:.2}"));
+            }
+            if let Some(m) = sample.mem_used_bytes {
+                r.memory = replace_metric_numerator(&r.memory, &format_kube_storage_bytes(m));
+            }
+            if !sample.disk_volumes.is_empty() {
+                r.disk = format_node_disk_summary(&sample.disk_volumes);
+                r.disk_volumes = sample.disk_volumes.clone();
+                r.disk_reason.clear();
+            }
+        } else if kind == "Pod"
+            && let Some(r) = snap
+                .resources
+                .iter_mut()
+                .find(|r| r.kind == "Pod" && r.namespace == namespace && r.name == name)
+        {
+            if let Some(c) = sample.cpu_cores {
+                r.cpu = format!("{c:.3}");
+            }
+            if let Some(m) = sample.mem_used_bytes {
+                let mib = m / (1024.0 * 1024.0);
+                r.memory = if mib >= 1024.0 {
+                    format!("{:.1}Gi", mib / 1024.0)
+                } else {
+                    format!("{:.0}Mi", mib)
+                };
+            }
+        }
+    }
+
+    sample
+}

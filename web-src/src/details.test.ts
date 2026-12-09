@@ -32,6 +32,16 @@ import {
   WorkspaceFileIcon,
 } from "./App";
 import { bytesToUnits, cpuUnitsToNumber, formatKubeMemory, toYamlLines, unitsToBytes } from "./ResourceDetails";
+import {
+  buildSegmentedPaths,
+  deriveResourceSeries,
+  extractChartableVolumes,
+  extractResourceLimits,
+  MAX_TRACKED_METRICS_SCOPES,
+  niceAxisTicks,
+  pushResourceMetricsSample,
+  resourceMetricsScope,
+} from "./resourceMetrics";
 
 describe("ResourceDetails helpers", () => {
   it("keeps identity visible and capped without shrinking the other enabled columns", () => {
@@ -789,5 +799,126 @@ describe("ResourceDetails helpers", () => {
     expect(afterHeartbeat.resources[0].memory).toBe("76.7Gi/857.9Gi");
     expect(afterHeartbeat.resources[0].disk).toBe("320.0Gi/1.9Ti");
     expect(afterHeartbeat.resources[0].disk_volumes?.length).toBe(3);
+  });
+
+  it("derives kubelet-cadence rates without 0 B/s sawtooth, extracts multi-volume chart series, and splits gaps", () => {
+    // 1. Kubelet updates network.time every 10s while drawer polls every 5s:
+    //    sample 0 (t=0s, netTs=0s) -> null rate
+    //    sample 1 (t=5s, netTs=10s, +100kB) -> 10,000 B/s
+    //    sample 2 (t=10s, netTs=10s unchanged!) -> holds 10,000 B/s instead of dropping to 0 B/s
+    //    sample 3 (t=60s, >35s gap!) -> gapBefore=true, resets rate to null
+    const samples = [
+      {
+        timestamp_ms: 100_000,
+        cpu_cores: 0.2,
+        mem_used_bytes: 100_000_000,
+        net_rx_bytes: 1_000_000,
+        net_tx_bytes: 500_000,
+        net_sample_time_ms: 100_000,
+        source: "kubelet",
+      },
+      {
+        timestamp_ms: 105_000,
+        cpu_cores: 0.3,
+        mem_used_bytes: 110_000_000,
+        net_rx_bytes: 1_100_000,
+        net_tx_bytes: 700_000,
+        net_sample_time_ms: 110_000,
+        source: "kubelet",
+      },
+      {
+        timestamp_ms: 110_000,
+        cpu_cores: 0.3,
+        mem_used_bytes: 112_000_000,
+        net_rx_bytes: 1_100_000,
+        net_tx_bytes: 700_000,
+        net_sample_time_ms: 110_000,
+        source: "kubelet",
+      },
+      {
+        timestamp_ms: 160_000,
+        cpu_cores: 0.4,
+        mem_used_bytes: 120_000_000,
+        net_rx_bytes: 1_500_000,
+        net_tx_bytes: 900_000,
+        net_sample_time_ms: 160_000,
+        source: "kubelet",
+      },
+    ];
+    const { points } = deriveResourceSeries(samples, 300_000);
+    expect(points).toHaveLength(4);
+    expect(points[0].netRxRate).toBeNull();
+    expect(points[1].netRxRate).toBeCloseTo(10_000, 1);
+    expect(points[1].netTxRate).toBeCloseTo(20_000, 1);
+    expect(points[2].netRxRate).toBeCloseTo(10_000, 1);
+    expect(points[2].netTxRate).toBeCloseTo(20_000, 1);
+    expect(points[3].gapBefore).toBe(true);
+    expect(points[3].netRxRate).toBeNull();
+
+    // 2. Segmented SVG paths break across gapBefore cleanly
+    const paths = buildSegmentedPaths(
+      [
+        { x: 10, y: 50, gapBefore: false },
+        { x: 20, y: 40, gapBefore: false },
+        { x: 50, y: 30, gapBefore: true },
+        { x: 60, y: 20, gapBefore: false },
+      ],
+      80,
+    );
+    expect(paths.line).toBe("M10,50 L20,40 M50,30 L60,20");
+    expect(paths.isolated).toEqual([]);
+
+    // 3. Multi-volume extraction filters read-only configMap/secret/projected mounts on Pods, keeps PVCs & emptyDir
+    const podJson = {
+      spec: {
+        containers: [
+          {
+            resources: {
+              requests: { cpu: "100m", memory: "128Mi" },
+              limits: { cpu: "500m", memory: "256Mi", "ephemeral-storage": "1Gi" },
+            },
+          },
+        ],
+        volumes: [
+          { name: "data", persistentVolumeClaim: { claimName: "data-pvc" } },
+          { name: "scratch", emptyDir: {} },
+          { name: "cfg", configMap: { name: "app-cfg" } },
+          { name: "tls", secret: { secretName: "app-tls" } },
+          { name: "kube-api-access-xyz", projected: {} },
+        ],
+      },
+    };
+    const limits = extractResourceLimits("Pod", podJson);
+    expect(limits.cpuLimitCores).toBeCloseTo(0.5, 4);
+    expect(limits.memLimitBytes).toBe(256 * 1024 * 1024);
+    expect(limits.fsLimitBytes).toBe(1024 * 1024 * 1024);
+
+    const podSample = {
+      timestamp_ms: 100_000,
+      fs_used_bytes: 50 * 1024 * 1024,
+      fs_capacity_bytes: 400 * 1024 * 1024 * 1024,
+      volumes: [
+        { name: "data", used_bytes: 6 * 1024 ** 3, capacity_bytes: 10 * 1024 ** 3, pvc_name: "data-pvc" },
+        { name: "scratch", used_bytes: 200 * 1024 ** 2, capacity_bytes: 400 * 1024 ** 3 },
+        { name: "cfg", used_bytes: 8192, capacity_bytes: 400 * 1024 ** 3 },
+        { name: "tls", used_bytes: 4096, capacity_bytes: 400 * 1024 ** 3 },
+        { name: "kube-api-access-xyz", used_bytes: 12288, capacity_bytes: 268_435_456 },
+      ],
+      source: "kubelet",
+    };
+    const chartVols = extractChartableVolumes("Pod", podSample, podJson, limits.fsLimitBytes);
+    expect(chartVols.map((v) => v.id)).toEqual(["data", "ephemeral-storage", "scratch"]);
+    expect(chartVols[0].label).toBe("data (PVC)");
+    expect(chartVols[0].pct).toBeCloseTo(60, 1);
+
+    // 4. Ring buffer enforces MAX_TRACKED_METRICS_SCOPES LRU eviction and niceAxisTicks uses binary/decimal steps
+    let hist = { byScope: {}, order: [] as string[] };
+    for (let i = 0; i < MAX_TRACKED_METRICS_SCOPES + 3; i++) {
+      const scope = resourceMetricsScope("ctx", "Pod", "ns", `pod-${i}`);
+      hist = pushResourceMetricsSample(hist, scope, { timestamp_ms: 1000 + i, source: "kubelet" });
+    }
+    expect(hist.order).toHaveLength(MAX_TRACKED_METRICS_SCOPES);
+    expect(Object.keys(hist.byScope)).toHaveLength(MAX_TRACKED_METRICS_SCOPES);
+    expect(niceAxisTicks(256 * 1024 * 1024, 3, 1024).at(-1)).toBeGreaterThanOrEqual(256 * 1024 * 1024);
   });
 });

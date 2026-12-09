@@ -37,6 +37,37 @@ export interface NodeDiskVolume {
   inodes_total?: number;
 }
 
+export interface PodVolumeUsage {
+  name: string;
+  used_bytes: number;
+  capacity_bytes: number;
+  available_bytes?: number;
+  pvc_name?: string;
+}
+
+export interface ResourceMetricsSample {
+  timestamp_ms: number;
+  cpu_cores?: number | null;
+  cpu_sample_time_ms?: number | null;
+  mem_used_bytes?: number | null;
+  fs_used_bytes?: number | null;
+  fs_capacity_bytes?: number | null;
+  fs_label?: string | null;
+  fs_rootfs_bytes?: number | null;
+  fs_logs_bytes?: number | null;
+  disk_read_bytes?: number | null;
+  disk_write_bytes?: number | null;
+  disk_io_time_ms?: number | null;
+  net_rx_bytes?: number | null;
+  net_tx_bytes?: number | null;
+  net_sample_time_ms?: number | null;
+  pod_count?: number | null;
+  volumes?: PodVolumeUsage[];
+  disk_volumes?: NodeDiskVolume[];
+  source: "kubelet" | "metrics-api" | "unavailable" | string;
+  note?: string;
+}
+
 export interface NodeMetricPatch {
   name: string;
   cpu?: string;
