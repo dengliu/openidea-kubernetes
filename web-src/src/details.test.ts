@@ -1,3 +1,5 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { autoFitColumnWidths, tableColumns } from "./columns";
 import {
@@ -32,11 +34,15 @@ import {
   WorkspaceFileIcon,
 } from "./App";
 import { bytesToUnits, cpuUnitsToNumber, formatKubeMemory, toYamlLines, unitsToBytes } from "./ResourceDetails";
+import { ResourceMetricsCharts } from "./ResourceMetricsCharts";
 import {
   buildSegmentedPaths,
   deriveResourceSeries,
   extractChartableVolumes,
   extractResourceLimits,
+  formatBinaryBytes,
+  formatDecimalBytes,
+  formatThroughputRate,
   MAX_TRACKED_METRICS_SCOPES,
   niceAxisTicks,
   pushResourceMetricsSample,
@@ -920,5 +926,86 @@ describe("ResourceDetails helpers", () => {
     expect(hist.order).toHaveLength(MAX_TRACKED_METRICS_SCOPES);
     expect(Object.keys(hist.byScope)).toHaveLength(MAX_TRACKED_METRICS_SCOPES);
     expect(niceAxisTicks(256 * 1024 * 1024, 3, 1024).at(-1)).toBeGreaterThanOrEqual(256 * 1024 * 1024);
+  });
+
+  it("preserves significant integer zeroes in decimal/binary byte formatting and rendered ResourceMetricsCharts", () => {
+    // Regression checks for 100 / 120 / 200 integer values across kB / MB / GB
+    expect(formatDecimalBytes(100_000)).toBe("100 kB");
+    expect(formatDecimalBytes(120_000)).toBe("120 kB");
+    expect(formatDecimalBytes(200_000)).toBe("200 kB");
+    expect(formatDecimalBytes(200_000_000)).toBe("200 MB");
+    expect(formatDecimalBytes(120_000_000_000)).toBe("120 GB");
+    expect(formatDecimalBytes(10_000)).toBe("10 kB");
+    expect(formatDecimalBytes(12_500)).toBe("12.5 kB");
+    expect(formatDecimalBytes(1_500)).toBe("1.5 kB");
+    expect(formatThroughputRate(100_000)).toBe("100 kB/s");
+    expect(formatThroughputRate(120_000)).toBe("120 kB/s");
+    expect(formatThroughputRate(200_000_000)).toBe("200 MB/s");
+
+    expect(formatBinaryBytes(100 * 1024)).toBe("100 KiB");
+    expect(formatBinaryBytes(120 * 1024 ** 2)).toBe("120 MiB");
+    expect(formatBinaryBytes(200 * 1024 ** 3)).toBe("200 GiB");
+
+    // Actual component render check: two Pod samples 1s apart increasing by 100_000 B (Net) and 120_000/200_000 B (Disk I/O)
+    const podSamples = [
+      {
+        timestamp_ms: 1_700_000_000_000,
+        cpu_cores: 0.1,
+        mem_used_bytes: 100 * 1024 ** 2,
+        net_rx_bytes: 199_900_000,
+        net_tx_bytes: 119_900_000,
+        net_sample_time_ms: 1_700_000_000_000,
+        disk_read_bytes: 99_880_000,
+        disk_write_bytes: 199_800_000,
+        disk_io_time_ms: 1_700_000_000_000,
+        source: "kubelet",
+      },
+      {
+        timestamp_ms: 1_700_000_001_000,
+        cpu_cores: 0.12,
+        mem_used_bytes: 120 * 1024 ** 2,
+        net_rx_bytes: 200_000_000,
+        net_tx_bytes: 120_000_000,
+        net_sample_time_ms: 1_700_000_001_000,
+        disk_read_bytes: 100_000_000,
+        disk_write_bytes: 200_000_000,
+        disk_io_time_ms: 1_700_000_001_000,
+        source: "kubelet",
+      },
+    ];
+    const baseProps = {
+      kind: "Pod",
+      drawerJson: null,
+      samples: podSamples,
+      loading: false,
+      paused: false,
+      timeWindow: "5m" as const,
+      selectedVolume: "all",
+      memoryScale: "auto" as const,
+      limits: extractResourceLimits("Pod", null),
+      onTimeWindowChange: () => {},
+      onDiskModeChange: () => {},
+      onSelectVolume: () => {},
+      onIoModeChange: () => {},
+      onMemoryScaleChange: () => {},
+      onTogglePause: () => {},
+      onClear: () => {},
+    };
+
+    const rateHtml = renderToStaticMarkup(
+      React.createElement(ResourceMetricsCharts, { ...baseProps, diskMode: "io", ioMode: "rate" }),
+    );
+    expect(rateHtml).toContain("↓ 100 kB/s · ↑ 100 kB/s");
+    expect(rateHtml).toContain("Total 200 MB / 120 MB");
+    expect(rateHtml).toContain("R 120 kB/s · W 200 kB/s");
+    expect(rateHtml).toContain("Total 100 MB / 200 MB");
+    expect(rateHtml).not.toContain("↓ 1 kB/s");
+    expect(rateHtml).not.toContain("Total 2 MB");
+
+    const totalHtml = renderToStaticMarkup(
+      React.createElement(ResourceMetricsCharts, { ...baseProps, diskMode: "io", ioMode: "total" }),
+    );
+    expect(totalHtml).toContain("200 MB / 120 MB");
+    expect(totalHtml).toContain("100 MB / 200 MB");
   });
 });

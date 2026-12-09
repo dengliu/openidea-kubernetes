@@ -105,7 +105,7 @@ export function formatBinaryBytes(bytes: number): string {
   }
   if (idx === 0) return `${Math.round(val)} B`;
   const digits = val >= 100 ? 1 : val >= 10 ? 1 : 2;
-  const formatted = val.toFixed(digits).replace(/\.?0+$/, "");
+  const formatted = digits > 0 ? val.toFixed(digits).replace(/(\.\d*?[1-9])0+$|\.0+$/, "$1") : val.toFixed(0);
   return `${formatted} ${units[idx]}`;
 }
 
@@ -120,7 +120,7 @@ export function formatDecimalBytes(bytes: number): string {
   }
   if (idx === 0) return `${Math.round(val)} B`;
   const digits = val >= 100 ? 0 : val >= 10 ? 1 : 2;
-  const formatted = val.toFixed(digits).replace(/\.?0+$/, "");
+  const formatted = digits > 0 ? val.toFixed(digits).replace(/(\.\d*?[1-9])0+$|\.0+$/, "$1") : val.toFixed(0);
   return `${formatted} ${units[idx]}`;
 }
 

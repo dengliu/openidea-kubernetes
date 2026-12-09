@@ -1,12 +1,12 @@
 id = "dengliu.kubernetes"
 name = "Kubernetes"
-version = "0.4.1"
+version = "0.4.2"
 icon = "icons/kubernetes-logo.svg"
 description = "Manage Kubernetes clusters, Helm releases and Kustomize overlays: cluster explorer with live Pod logs, shell and port-forward, YAML completion, cross-resource navigation, gutter markers, manifest inspections, and MCP tools."
 authors = ["Deng Liu"]
 homepage = "https://github.com/dengliu/openidea-kubernetes"
 license = "Apache-2.0"
-change-notes = "0.4.1 — replace the drawer metrics stub with a Docker-style synchronized 2x2 SVG Resource Usage dashboard (1m/5m/15m live windows, multi-volume All (%) Filesystem overlay + per-volume focus, Disk I/O toggle, Network I/O, Workload CPU/Memory aggregation, and kubelet-cadence rate smoothing) and upgrade Pod Volume & Mounts to a structured table with live kubelet volume sizes."
+change-notes = "0.4.2 — fix formatDecimalBytes trimming significant integer zeroes on values >= 100 (e.g. 100 kB/s, 200 MB) in the live 2x2 SVG Resource Usage dashboard and add rendered component regression tests."
 categories = ["tools", "frameworks"]
 engines.openidea = "^1.8"
 wasm = "dist/plugin.wasm"
