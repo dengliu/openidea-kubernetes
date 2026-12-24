@@ -25,6 +25,7 @@ import {
   NS_VIEWPORT_HEIGHT,
   parseNodeMetricRatio,
   pruneSnapshotToNamespaceScope,
+  resolveNavigableTargetCategory,
   resolveSelectedNamespaces,
   shouldRunClusterGroundTruthSearch,
   shouldTriggerAutoLoadMore,
@@ -33,7 +34,15 @@ import {
   VIRTUAL_ROW_HEIGHT,
   WorkspaceFileIcon,
 } from "./App";
-import { bytesToUnits, cpuUnitsToNumber, formatKubeMemory, toYamlLines, unitsToBytes } from "./ResourceDetails";
+import {
+  bytesToUnits,
+  cpuUnitsToNumber,
+  formatKubeMemory,
+  ResourceDetails,
+  resolvePodParentChain,
+  toYamlLines,
+  unitsToBytes,
+} from "./ResourceDetails";
 import { ResourceMetricsCharts } from "./ResourceMetricsCharts";
 import {
   buildSegmentedPaths,
@@ -1007,5 +1016,161 @@ describe("ResourceDetails helpers", () => {
     );
     expect(totalHtml).toContain("200 MB / 120 MB");
     expect(totalHtml).toContain("100 MB / 200 MB");
+  });
+
+  it("resolves and renders Pod Parent Resource chains (Deployment, StatefulSet, DaemonSet, standalone) and navigable target pages", () => {
+    const basePod = {
+      kind: "Pod",
+      name: "web-7d9f8-abc",
+      namespace: "prod",
+      status: "Running",
+      ready: "1/1",
+      age: "1d",
+      detail: "",
+      containers: ["web"],
+      ports: [],
+      data_keys: [],
+      controlled_by_kind: "ReplicaSet",
+      controlled_by_name: "web-7d9f8",
+    };
+
+    // 1. Client-side ancestor lookup resolves Pod -> ReplicaSet -> Deployment before backend extras arrive
+    const snapshotResources = [
+      {
+        kind: "ReplicaSet",
+        name: "web-7d9f8",
+        namespace: "prod",
+        status: "Ready",
+        ready: "3/3",
+        age: "5d",
+        detail: "",
+        containers: [],
+        ports: [],
+        data_keys: [],
+        controlled_by_kind: "Deployment",
+        controlled_by_name: "web",
+      },
+      {
+        kind: "Deployment",
+        name: "web",
+        namespace: "prod",
+        status: "Ready",
+        ready: "3/3",
+        age: "10d",
+        detail: "",
+        containers: [],
+        ports: [],
+        data_keys: [],
+      },
+      {
+        kind: "CustomResourceDefinition",
+        name: "rollouts.argoproj.io",
+        namespace: "",
+        status: "Namespaced",
+        ready: "Rollout",
+        age: "30d",
+        detail: "argoproj.io",
+        containers: [],
+        ports: [],
+        data_keys: [],
+      },
+    ];
+    const clientChain = resolvePodParentChain(
+      basePod,
+      {
+        metadata: {
+          name: "web-7d9f8-abc",
+          namespace: "prod",
+          ownerReferences: [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: "web-7d9f8", controller: true }],
+        },
+      },
+      undefined,
+      snapshotResources,
+    );
+    expect(clientChain.map((p) => `${p.kind}/${p.name}:${p.direct}`)).toEqual([
+      "Deployment/web:false",
+      "ReplicaSet/web-7d9f8:true",
+    ]);
+
+    // 2. Rendered ResourceDetails shows Parent Resource section with Deployment + sub-controller ReplicaSet
+    const podHtml = renderToStaticMarkup(
+      React.createElement(ResourceDetails, {
+        selectedResource: basePod,
+        drawerJson: {
+          metadata: {
+            name: "web-7d9f8-abc",
+            namespace: "prod",
+            ownerReferences: [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: "web-7d9f8", controller: true }],
+          },
+          spec: { nodeName: "worker-01" },
+          status: { phase: "Running" },
+        },
+        allResources: snapshotResources,
+        allEvents: [],
+        extraPods: [],
+        extraResources: [],
+        extraEvents: [],
+        parentResources: [
+          { kind: "Deployment", name: "web", namespace: "prod", status: "Ready", ready: "3/3", direct: false, controller: true },
+          { kind: "ReplicaSet", name: "web-7d9f8", namespace: "prod", status: "Ready", ready: "3/3", direct: true, controller: true },
+        ],
+        formatCreatedDetailed: () => "1d",
+        formatAgeShort: () => "1d",
+        statusClass: (s) => (s === "Ready" || s === "Running" ? "ok" : ""),
+        onSelectNamespace: () => {},
+        onOpenResourceByRef: () => {},
+        onPortForward: () => {},
+      }),
+    );
+    expect(podHtml).toContain("Parent Resource");
+    expect(podHtml).toContain("Deployment");
+    expect(podHtml).toContain("web");
+    expect(podHtml).toContain("↳ ReplicaSet");
+    expect(podHtml).toContain("web-7d9f8");
+    expect(podHtml).toContain("3/3");
+
+    // 3. Standalone Pod renders explicit Standalone Pod message once drawerJson loads
+    const standaloneHtml = renderToStaticMarkup(
+      React.createElement(ResourceDetails, {
+        selectedResource: { ...basePod, name: "debug-pod", controlled_by_kind: "", controlled_by_name: "" },
+        drawerJson: { metadata: { name: "debug-pod", namespace: "prod" }, spec: {}, status: { phase: "Running" } },
+        allResources: [],
+        allEvents: [],
+        extraPods: [],
+        extraResources: [],
+        extraEvents: [],
+        parentResources: [],
+        formatCreatedDetailed: () => "1d",
+        formatAgeShort: () => "1d",
+        statusClass: () => "",
+        onSelectNamespace: () => {},
+        onOpenResourceByRef: () => {},
+        onPortForward: () => {},
+      }),
+    );
+    expect(standaloneHtml).toContain("Parent Resource");
+    expect(standaloneHtml).toContain("None (Standalone Pod)");
+
+    // 4. Navigable target category resolution maps workloads and known CRDs to their pages
+    expect(resolveNavigableTargetCategory("Deployment", snapshotResources)).toEqual({
+      category: "Deployment",
+      resourceKind: "Deployment",
+    });
+    expect(resolveNavigableTargetCategory("StatefulSet", snapshotResources)).toEqual({
+      category: "StatefulSet",
+      resourceKind: "StatefulSet",
+    });
+    expect(resolveNavigableTargetCategory("DaemonSet", snapshotResources)).toEqual({
+      category: "DaemonSet",
+      resourceKind: "DaemonSet",
+    });
+    expect(resolveNavigableTargetCategory("Rollout", snapshotResources)).toEqual({
+      category: "CR:rollouts.argoproj.io",
+      resourceKind: "CR:rollouts.argoproj.io",
+    });
+    expect(resolveNavigableTargetCategory("UnknownWidget", snapshotResources)).toEqual({
+      category: null,
+      resourceKind: "UnknownWidget",
+    });
   });
 });

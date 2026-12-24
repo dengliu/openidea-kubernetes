@@ -25,17 +25,18 @@ use intelligence::{
     line_markers_for, normalize_slashes, project_of,
 };
 use kubectl::{
-    ActiveWatchStream, ClusterSnapshot, FetchOptions, KubeConfigState, ParsedWatchFrame,
-    WatchManager, WatchSpec, apply_or_diff_manifest, build_kustomize, cordon_node,
-    delete_cluster_resource_opts, drain_node, enforce_large_cluster_scope, exec_pod_command,
-    extract_object_resource_version, fetch_category_into_snapshot, fetch_category_with_options,
-    fetch_cluster_snapshot, fetch_helm_release_detail, fetch_kubeconfig_overview,
-    fetch_namespaces_into_snapshot, fetch_nodes_into_snapshot, fetch_pod_logs,
-    fetch_resource_extras, inspect_cluster_resource, inspect_cluster_resource_json,
-    open_debug_terminal, open_exec_or_debug_terminal, open_exec_terminal,
-    open_follow_logs_terminal, open_node_shell_terminal, open_port_forward_terminal,
-    render_helm_template, resolve_project, resolve_watch_endpoint, rollout_restart, scale_workload,
-    suspend_cronjob, trigger_cronjob, workspace_manifests_json,
+    ActiveWatchStream, ClusterResource, ClusterSnapshot, FetchOptions, KubeConfigState,
+    ParsedWatchFrame, WatchManager, WatchSpec, apply_or_diff_manifest, build_kustomize,
+    cordon_node, delete_cluster_resource_opts, drain_node, enforce_large_cluster_scope,
+    exec_pod_command, extract_object_resource_version, fetch_category_into_snapshot,
+    fetch_category_with_options, fetch_cluster_snapshot, fetch_helm_release_detail,
+    fetch_kubeconfig_overview, fetch_namespaces_into_snapshot, fetch_nodes_into_snapshot,
+    fetch_pod_logs, fetch_resource_extras, fetch_resource_extras_with_crds,
+    inspect_cluster_resource, inspect_cluster_resource_json,
+    inspect_cluster_resource_json_with_hint, open_debug_terminal, open_exec_or_debug_terminal,
+    open_exec_terminal, open_follow_logs_terminal, open_node_shell_terminal,
+    open_port_forward_terminal, render_helm_template, resolve_project, resolve_watch_endpoint,
+    rollout_restart, scale_workload, suspend_cronjob, trigger_cronjob, workspace_manifests_json,
 };
 use manifest::{parse_yaml, utf16_len};
 use openidea_plugin::host::{self, storage};
@@ -1852,21 +1853,44 @@ impl KubernetesPlugin {
                 let kind = v.get("kind").and_then(Value::as_str).unwrap_or("Pod");
                 let ns = v.get("namespace").and_then(Value::as_str).unwrap_or("");
                 let name = v.get("name").and_then(Value::as_str).unwrap_or("");
-                match inspect_cluster_resource_json(&project, &cfg, kind, ns, name) {
-                    Ok(out) => {
+                let node_hint = v.get("nodeName").and_then(Value::as_str);
+                match inspect_cluster_resource_json_with_hint(
+                    &project, &cfg, kind, ns, name, node_hint,
+                ) {
+                    Ok((resolved_ns, out)) => {
+                        let eff_ns = resolved_ns.as_str();
                         let rv = extract_object_resource_version(&out);
-                        self.sync_drawer_watch(&project, &cfg, kind, ns, name, rv);
+                        self.sync_drawer_watch(&project, &cfg, kind, eff_ns, name, rv);
                         let msg = json!({
                             "op": "resource-json",
                             "kind": kind,
-                            "namespace": ns,
+                            "namespace": eff_ns,
+                            "requestedNamespace": ns,
                             "name": name,
                             "json": out,
                             "drawerWatching": self.watches.drawer_stream.is_some(),
                         });
                         let _ = host::post_view_message(VIEW_ID, &msg.to_string());
-                        let mut extras =
-                            fetch_resource_extras(&project, &cfg, kind, ns, name, &out);
+                        let known_crds: Vec<ClusterResource> = self
+                            .snapshot
+                            .as_ref()
+                            .map(|s| {
+                                s.resources
+                                    .iter()
+                                    .filter(|r| r.kind == "CustomResourceDefinition")
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut extras = fetch_resource_extras_with_crds(
+                            &project,
+                            &cfg,
+                            kind,
+                            eff_ns,
+                            name,
+                            &out,
+                            &known_crds,
+                        );
                         if kind == "Node" {
                             let cache_key = Self::node_metrics_cache_key(&cfg);
                             let cache = self.node_metrics_cache.entry(cache_key).or_default();
@@ -7505,5 +7529,144 @@ container_fs_writes_bytes_total{container="",device="/dev/nvme0n1",id="/",image=
         .unwrap();
         assert_eq!(wl_msg["sample"]["source"], "metrics-api");
         assert_eq!(wl_msg["sample"]["pod_count"], 2);
+    }
+
+    #[test]
+    fn inspect_json_resolves_pod_parent_chains_and_empty_namespace_fallback() {
+        let host = install_mock_with_kubectl();
+        host.on_process("kubectl", move |args, _stdin| {
+            let joined = args.join(" ");
+            let stdout = if joined.contains("config view") {
+                KUBECONFIG_JSON.to_owned()
+            } else if joined.contains("--raw")
+                && joined.contains("metadata.name%3Dagent-pod-1%2Cspec.nodeName%3Dworker-01")
+            {
+                r#"{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"agent-pod-1","namespace":"monitoring","resourceVersion":"501","ownerReferences":[{"apiVersion":"apps/v1","kind":"DaemonSet","name":"log-agent","controller":true}]},"spec":{"nodeName":"worker-01"},"status":{"phase":"Running"}}]}"#.to_owned()
+            } else if joined.contains("get daemonsets log-agent") && joined.contains("-n monitoring")
+            {
+                r#"{"apiVersion":"apps/v1","kind":"DaemonSet","metadata":{"name":"log-agent","namespace":"monitoring"},"status":{"desiredNumberScheduled":12,"numberReady":12}}"#.to_owned()
+            } else if joined.contains("get pod web-7d9f8-abc") && joined.contains("-n prod") {
+                r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web-7d9f8-abc","namespace":"prod","resourceVersion":"701","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"web-7d9f8","controller":true}]},"spec":{"nodeName":"worker-02"},"status":{"phase":"Running"}}"#.to_owned()
+            } else if joined.contains("get replicasets web-7d9f8") && joined.contains("-n prod") {
+                r#"{"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"web-7d9f8","namespace":"prod","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"web","controller":true}]},"spec":{"replicas":3},"status":{"readyReplicas":3}}"#.to_owned()
+            } else if joined.contains("get deployments web") && joined.contains("-n prod") {
+                r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web","namespace":"prod"},"spec":{"replicas":3},"status":{"readyReplicas":3,"updatedReplicas":3}}"#.to_owned()
+            } else if joined.contains("get pod standalone-1") && joined.contains("-n prod") {
+                r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"standalone-1","namespace":"prod","resourceVersion":"801"},"spec":{"nodeName":"worker-02"},"status":{"phase":"Running"}}"#.to_owned()
+            } else if joined.contains("get events") {
+                r#"{"items":[]}"#.to_owned()
+            } else {
+                String::new()
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout,
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = KubernetesPlugin::default();
+
+        // 1. Pod -> ReplicaSet -> Deployment resolves full 2-hop parent chain (Deployment first, ReplicaSet second)
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"inspect-json","kind":"Pod","namespace":"prod","name":"web-7d9f8-abc"}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        let deploy_extras: Value = serde_json::from_str(
+            &host
+                .view_messages()
+                .into_iter()
+                .rev()
+                .find(|(_, raw)| raw.contains(r#""op":"resource-extras""#) && raw.contains("web-7d9f8-abc"))
+                .expect("deployment pod resource-extras")
+                .1,
+        )
+        .unwrap();
+        let parents = deploy_extras["parentResources"].as_array().unwrap();
+        assert_eq!(parents.len(), 2);
+        assert_eq!(parents[0]["kind"], "Deployment");
+        assert_eq!(parents[0]["name"], "web");
+        assert_eq!(parents[0]["namespace"], "prod");
+        assert_eq!(parents[0]["ready"], "3/3");
+        assert_eq!(parents[0]["status"], "Ready");
+        assert_eq!(parents[0]["direct"], false);
+        assert_eq!(parents[1]["kind"], "ReplicaSet");
+        assert_eq!(parents[1]["name"], "web-7d9f8");
+        assert_eq!(parents[1]["direct"], true);
+
+        // 2. Pod inspected with empty namespace (from large-cluster search) resolves its real namespace + DaemonSet parent
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"inspect-json","kind":"Pod","namespace":"","name":"agent-pod-1","nodeName":"worker-01"}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        let resolved_json_msg: Value = serde_json::from_str(
+            &host
+                .view_messages()
+                .into_iter()
+                .rev()
+                .find(|(_, raw)| raw.contains(r#""op":"resource-json""#) && raw.contains("agent-pod-1"))
+                .expect("resolved pod resource-json")
+                .1,
+        )
+        .unwrap();
+        assert_eq!(resolved_json_msg["namespace"], "monitoring");
+        assert_eq!(resolved_json_msg["requestedNamespace"], "");
+
+        let ds_extras: Value = serde_json::from_str(
+            &host
+                .view_messages()
+                .into_iter()
+                .rev()
+                .find(|(_, raw)| raw.contains(r#""op":"resource-extras""#) && raw.contains("agent-pod-1"))
+                .expect("daemonset pod resource-extras")
+                .1,
+        )
+        .unwrap();
+        assert_eq!(ds_extras["namespace"], "monitoring");
+        let ds_parents = ds_extras["parentResources"].as_array().unwrap();
+        assert_eq!(ds_parents.len(), 1);
+        assert_eq!(ds_parents[0]["kind"], "DaemonSet");
+        assert_eq!(ds_parents[0]["name"], "log-agent");
+        assert_eq!(ds_parents[0]["namespace"], "monitoring");
+        assert_eq!(ds_parents[0]["ready"], "12/12");
+        assert_eq!(ds_parents[0]["direct"], true);
+
+        // 3. Standalone Pod has empty parentResources
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"inspect-json","kind":"Pod","namespace":"prod","name":"standalone-1"}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        let standalone_extras: Value = serde_json::from_str(
+            &host
+                .view_messages()
+                .into_iter()
+                .rev()
+                .find(|(_, raw)| raw.contains(r#""op":"resource-extras""#) && raw.contains("standalone-1"))
+                .expect("standalone pod resource-extras")
+                .1,
+        )
+        .unwrap();
+        assert_eq!(
+            standalone_extras["parentResources"].as_array().unwrap().len(),
+            0
+        );
     }
 }

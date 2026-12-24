@@ -26,6 +26,7 @@ import type {
   ContainerStateBadge,
   NodeDiskVolume,
   NodeMetricPatch,
+  ParentResourceInfo,
   RemoteSearchState,
   ResourceMetricsSample,
   WorkspaceManifest,
@@ -396,6 +397,42 @@ const SIDEBAR_TREE: SidebarGroup[] = [
     ],
   },
 ];
+
+const NAVIGABLE_RESOURCE_KINDS = new Set<string>(
+  SIDEBAR_TREE.flatMap((g) => [
+    ...(g.leafKind ? [g.leafKind] : []),
+    ...(g.items ? g.items.map((i) => i.kind) : []),
+  ]).filter((k) => !["WorkloadsOverview", "ClusterOverview", "ClusterCatalog", "Workspace"].includes(k)),
+);
+
+/**
+ * Resolves a referenced Kubernetes resource `kind` (and optional CRD name) to the
+ * sidebar/tab category page it belongs to, or `null` when only the detail drawer can open.
+ */
+export function resolveNavigableTargetCategory(
+  kind: string,
+  allResources: ClusterResource[],
+  crdName?: string,
+): { category: string | null; resourceKind: string } {
+  if (kind.startsWith("CR:")) {
+    return { category: kind, resourceKind: kind };
+  }
+  if (NAVIGABLE_RESOURCE_KINDS.has(kind)) {
+    return { category: kind, resourceKind: kind };
+  }
+  if (crdName && crdName.trim()) {
+    const crKey = `CR:${crdName.trim()}`;
+    return { category: crKey, resourceKind: crKey };
+  }
+  const crd = allResources.find(
+    (r) => r.kind === "CustomResourceDefinition" && (r.ready || "").toLowerCase() === kind.toLowerCase(),
+  );
+  if (crd?.name) {
+    const crKey = `CR:${crd.name}`;
+    return { category: crKey, resourceKind: crKey };
+  }
+  return { category: null, resourceKind: kind };
+}
 
 const POD_COLUMNS: ColumnDef[] = [
   { id: "name", label: "Name", defaultWidth: 230, defaultVisible: true },
@@ -1777,6 +1814,7 @@ export function App() {
   const [drawerJson, setDrawerJson] = useState<Record<string, any> | null>(null);
   const [drawerExtraPods, setDrawerExtraPods] = useState<ClusterResource[]>([]);
   const [drawerExtraResources, setDrawerExtraResources] = useState<ClusterResource[]>([]);
+  const [drawerExtraParents, setDrawerExtraParents] = useState<ParentResourceInfo[]>([]);
   const [drawerExtraEvents, setDrawerExtraEvents] = useState<ClusterEvent[]>([]);
   const [drawerNodeDiskVolumes, setDrawerNodeDiskVolumes] = useState<NodeDiskVolume[]>([]);
   const [drawerNodeDiskReason, setDrawerNodeDiskReason] = useState<string>("");
@@ -2345,15 +2383,74 @@ export function App() {
           }
           setTableScrollTop(0);
         } else if (m.op === "resource-json") {
+          const msgKind = typeof m.kind === "string" ? m.kind : "";
+          const msgNs = typeof m.namespace === "string" ? m.namespace : "";
+          const reqNs = typeof m.requestedNamespace === "string" ? m.requestedNamespace : msgNs;
+          const msgName = typeof m.name === "string" ? m.name : "";
+          const curKey = selectedRowKeyRef.current;
+          const exactMatch = curKey === `${msgKind}:${msgNs}/${msgName}`;
+          const resolvedNsMatch = Boolean(msgNs && curKey === `${msgKind}:${reqNs}/${msgName}`);
+          const emptyNsMatch = Boolean(msgNs && curKey === `${msgKind}:/${msgName}`);
+          if (msgKind && msgName && curKey && !exactMatch && !resolvedNsMatch && !emptyNsMatch) {
+            return;
+          }
           setDrawerWatching(Boolean(m.drawerWatching));
+          let parsedJson: Record<string, any> | null = null;
           try {
-            setDrawerJson(JSON.parse(m.json));
+            parsedJson = JSON.parse(m.json);
           } catch {
-            setDrawerJson(null);
+            parsedJson = null;
+          }
+          setDrawerJson(parsedJson);
+          const resolvedNs = msgNs || String(parsedJson?.metadata?.namespace || "");
+          if (resolvedNs && !exactMatch && (resolvedNsMatch || emptyNsMatch)) {
+            const nextKey = `${msgKind}:${resolvedNs}/${msgName}`;
+            selectedRowKeyRef.current = nextKey;
+            setSelectedRowKey(nextKey);
+            const firstOwner = Array.isArray(parsedJson?.metadata?.ownerReferences)
+              ? parsedJson.metadata.ownerReferences[0]
+              : null;
+            const ownerKind = typeof firstOwner?.kind === "string" ? firstOwner.kind : "";
+            const ownerName = typeof firstOwner?.name === "string" ? firstOwner.name : "";
+            setSelectedResourceFallback((prev) =>
+              prev && prev.kind === msgKind && prev.name === msgName
+                ? {
+                    ...prev,
+                    namespace: resolvedNs,
+                    controlled_by_kind: prev.controlled_by_kind || ownerKind,
+                    controlled_by_name: prev.controlled_by_name || ownerName,
+                  }
+                : prev,
+            );
+            setRemoteSearch((prev) => {
+              if (!prev || prev.category !== msgKind) return prev;
+              let patched = false;
+              const nextResources = prev.resources.map((r) => {
+                if (r.kind === msgKind && r.name === msgName && !r.namespace) {
+                  patched = true;
+                  return {
+                    ...r,
+                    namespace: resolvedNs,
+                    controlled_by_kind: r.controlled_by_kind || ownerKind,
+                    controlled_by_name: r.controlled_by_name || ownerName,
+                  };
+                }
+                return r;
+              });
+              return patched ? { ...prev, resources: nextResources } : prev;
+            });
           }
         } else if (m.op === "resource-extras") {
+          const eKind = typeof m.kind === "string" ? m.kind : "";
+          const eNs = typeof m.namespace === "string" ? m.namespace : "";
+          const eName = typeof m.name === "string" ? m.name : "";
+          const curKey = selectedRowKeyRef.current;
+          if (eKind && eName && curKey && curKey !== `${eKind}:${eNs}/${eName}` && curKey !== `${eKind}:/${eName}`) {
+            return;
+          }
           setDrawerExtraPods(Array.isArray(m.relatedPods) ? m.relatedPods : []);
           setDrawerExtraResources(Array.isArray(m.relatedResources) ? m.relatedResources : []);
+          setDrawerExtraParents(Array.isArray(m.parentResources) ? m.parentResources : []);
           setDrawerExtraEvents(Array.isArray(m.events) ? m.events : []);
           setDrawerNodeDiskVolumes(Array.isArray(m.nodeDiskVolumes) ? m.nodeDiskVolumes : []);
           setDrawerNodeDiskReason(typeof m.nodeDiskReason === "string" ? m.nodeDiskReason : "");
@@ -4135,6 +4232,7 @@ export function App() {
       return;
     }
     const key = `${res.kind}:${res.namespace}/${res.name}`;
+    selectedRowKeyRef.current = key;
     setSelectedRowKey(key);
     setSelectedResourceFallback(res);
     setDrawerOpen(true);
@@ -4147,6 +4245,7 @@ export function App() {
       setDrawerJson(null);
       setDrawerExtraPods([]);
       setDrawerExtraResources([]);
+      setDrawerExtraParents([]);
       setDrawerExtraEvents([]);
       setDrawerNodeDiskVolumes(res.kind === "Node" ? res.disk_volumes || [] : []);
       setDrawerNodeDiskReason(res.kind === "Node" ? res.disk_reason || "" : "");
@@ -4155,6 +4254,7 @@ export function App() {
         kind: res.kind,
         namespace: res.namespace,
         name: res.name,
+        nodeName: res.node_name || undefined,
       });
     } else if (mode === "describe") {
       setDrawerRawText("Running kubectl describe…");
@@ -4168,30 +4268,27 @@ export function App() {
     }
   }
 
-  function openResourceByRef(kind: string, name: string, namespace?: string) {
-    const clusterScoped = [
-      "Node",
-      "Namespace",
-      "PersistentVolume",
-      "StorageClass",
-      "CustomResourceDefinition",
-      "ClusterRole",
-      "ClusterRoleBinding",
-      "IngressClass",
-      "PriorityClass",
-      "RuntimeClass",
-      "MutatingWebhookConfiguration",
-      "ValidatingWebhookConfiguration",
-    ].includes(kind);
+  function openResourceByRef(kind: string, name: string, namespace?: string, crdName?: string) {
+    const allRes = snapshot.resources || [];
+    const { category, resourceKind } = resolveNavigableTargetCategory(kind, allRes, crdName);
+    const crdMeta = resourceKind.startsWith("CR:")
+      ? allRes.find((r) => r.kind === "CustomResourceDefinition" && r.name === resourceKind.slice(3))
+      : undefined;
+    const clusterScoped =
+      CLUSTER_SCOPED_KINDS.has(kind) ||
+      Boolean(crdMeta && (crdMeta.status || "").toLowerCase() === "cluster");
     const ns = clusterScoped ? "" : (namespace ?? snapshot.current_namespace ?? "");
     const existing =
-      (snapshot.resources || []).find(
-        (r) => r.kind === kind && r.name === name && (clusterScoped || !ns || r.namespace === ns),
+      allRes.find(
+        (r) =>
+          (r.kind === resourceKind || r.kind === kind) &&
+          r.name === name &&
+          (clusterScoped || !ns || r.namespace === ns),
       ) ||
-      drawerExtraPods.find((r) => r.kind === kind && r.name === name && (!ns || r.namespace === ns)) ||
-      drawerExtraResources.find((r) => r.kind === kind && r.name === name && (!ns || r.namespace === ns));
+      drawerExtraPods.find((r) => (r.kind === resourceKind || r.kind === kind) && r.name === name && (!ns || r.namespace === ns)) ||
+      drawerExtraResources.find((r) => (r.kind === resourceKind || r.kind === kind) && r.name === name && (!ns || r.namespace === ns));
     const target: ClusterResource = existing || {
-      kind,
+      kind: resourceKind,
       name,
       namespace: ns,
       status: "Active",
@@ -4205,15 +4302,42 @@ export function App() {
       cpu: "",
       memory: "",
       restarts: 0,
-      controlled_by_kind: "",
-      controlled_by_name: "",
+      controlled_by_kind: resourceKind.startsWith("CR:") ? kind : "",
+      controlled_by_name: resourceKind.startsWith("CR:") ? resourceKind.slice(3) : "",
       pod_ip: "",
       host_ip: "",
       node_name: "",
       qos: "",
       labels: [],
     };
+
+    // Open the target drawer first so `inspect-json` runs ahead of category pagination on large clusters.
     openResourceDrawer(target, "overview");
+
+    if (category && category !== activeKindRef.current) {
+      activeKindRef.current = category;
+      setActiveKind(category);
+      setSortCol(category === "CustomResourceDefinition" ? "crd_resource" : category === "Event" ? "age" : "name");
+      setSortAsc(true);
+      setCheckedRows({});
+      setBulkDeleteConfirmOpen(false);
+      setColMenuOpen(false);
+      autoLoadTokenInFlightRef.current = "";
+      setLoadingMore(false);
+      const q = searchQuery.trim().toLowerCase();
+      if (q && !name.toLowerCase().includes(q) && !ns.toLowerCase().includes(q)) {
+        setSearchQuery("");
+      }
+      const parentGroup = SIDEBAR_TREE.find((g) => g.items?.some((i) => i.kind === category));
+      if (parentGroup) {
+        setExpandedGroups((prev) => ({ ...prev, [parentGroup.id]: true }));
+      } else if (category.startsWith("CR:")) {
+        setExpandedGroups((prev) => ({ ...prev, crd: true }));
+      }
+      setPageLoading(true);
+      loadedLazyRef.current[category] = true;
+      sendToBackend({ op: "load-category", category, limit: pageSize, pageIndex: 1 });
+    }
   }
 
   function applyMcpNavigate(m: Record<string, any>) {
@@ -6863,6 +6987,7 @@ export function App() {
                   extraPods={drawerExtraPods}
                   extraResources={drawerExtraResources}
                   extraEvents={drawerExtraEvents}
+                  parentResources={drawerExtraParents}
                   nodeDiskVolumes={drawerNodeDiskVolumes}
                   nodeDiskReason={drawerNodeDiskReason}
                   podVolumeUsages={latestDrawerMetricsSample?.volumes}

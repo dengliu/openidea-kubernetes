@@ -314,6 +314,27 @@ pub struct ClusterResource {
     pub labels: Vec<String>,
 }
 
+/// One resolved owner/ancestor in a Kubernetes resource's `ownerReferences` hierarchy
+/// (for example `Deployment -> ReplicaSet` for a Pod, or `CronJob -> Job`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentResourceInfo {
+    pub kind: String,
+    pub name: String,
+    pub namespace: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_version: String,
+    #[serde(default)]
+    pub controller: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ready: String,
+    #[serde(default)]
+    pub direct: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub crd_name: String,
+}
+
 /// Summary of one Kubernetes event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterEvent {
@@ -5369,10 +5390,17 @@ pub fn inspect_cluster_resource(
     } else {
         kubectl_resource_info(kind)
     };
-    let mut args = if cluster_scoped || namespace.is_empty() {
+    let resolved_ns = if !cluster_scoped && namespace.is_empty() {
+        resolve_resource_json_across_namespaces(project, cfg, kind, &target_type, name, None)
+            .map(|(ns, _)| ns)
+            .unwrap_or_default()
+    } else {
+        namespace.to_owned()
+    };
+    let mut args = if cluster_scoped || resolved_ns.is_empty() {
         cfg.base_args(false)
     } else {
-        cfg.target_args(Some(namespace))
+        cfg.target_args(Some(&resolved_ns))
     };
     if as_yaml {
         args.extend([
@@ -5395,6 +5423,90 @@ pub fn inspect_cluster_resource(
     Ok(out.stdout)
 }
 
+/// Resolves a namespaced resource across all namespaces when `namespace` was left blank
+/// (e.g. a Pod selected from a large-cluster `includeObject=None` watch-cache search).
+fn resolve_resource_json_across_namespaces(
+    project: &Project,
+    cfg: &KubeConfigState,
+    kind: &str,
+    target_type: &str,
+    name: &str,
+    node_name_hint: Option<&str>,
+) -> Option<(String, String)> {
+    let parse_first_item = |stdout: &str| -> Option<(String, String)> {
+        let mut root: Value = serde_json::from_str(stdout).ok()?;
+        let items = root.get_mut("items")?.as_array_mut()?;
+        if items.is_empty() {
+            return None;
+        }
+        let mut item = items.remove(0);
+        if let Some(obj) = item.as_object_mut() {
+            if !obj.contains_key("kind") && !kind.starts_with("CR:") {
+                obj.insert("kind".into(), Value::String(kind.to_owned()));
+            }
+            if !obj.contains_key("apiVersion")
+                && let Some(api_v) = root.get("apiVersion").and_then(Value::as_str)
+            {
+                obj.insert("apiVersion".into(), Value::String(api_v.to_owned()));
+            }
+        }
+        let resolved_ns = item
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let serialized = serde_json::to_string(&item).ok()?;
+        Some((resolved_ns, serialized))
+    };
+
+    if let Some((api_prefix, plural, false)) = k8s_api_endpoint_info(kind) {
+        let mut selectors: Vec<String> = Vec::new();
+        if kind == "Pod"
+            && let Some(node) = node_name_hint.map(str::trim).filter(|s| !s.is_empty())
+        {
+            selectors.push(format!("metadata.name={name},spec.nodeName={node}"));
+        }
+        selectors.push(format!("metadata.name={name}"));
+
+        for sel in selectors {
+            let enc = url_encode_component(&sel);
+            let mut raw_args = cfg.base_args(false);
+            raw_args.extend([
+                "get".into(),
+                "--raw".into(),
+                format!("{api_prefix}/{plural}?fieldSelector={enc}&limit=5"),
+            ]);
+            if let Ok(out) = run_kubectl_timed(project, &raw_args, None, Some(5))
+                && out.status == Some(0)
+                && out.stdout.trim_start().starts_with('{')
+                && let Some(found) = parse_first_item(&out.stdout)
+            {
+                return Some(found);
+            }
+        }
+    }
+
+    let mut list_args = cfg.base_args(false);
+    list_args.extend([
+        "get".into(),
+        target_type.to_owned(),
+        "-A".into(),
+        "--field-selector".into(),
+        format!("metadata.name={name}"),
+        "-o".into(),
+        "json".into(),
+    ]);
+    if let Ok(out) = run_kubectl_timed(project, &list_args, None, Some(5))
+        && out.status == Some(0)
+        && out.stdout.trim_start().starts_with('{')
+        && let Some(found) = parse_first_item(&out.stdout)
+    {
+        return Some(found);
+    }
+
+    None
+}
+
 /// Runs `kubectl get <kind> <name> -o json` to populate the Freelens structured Detail Drawer.
 pub fn inspect_cluster_resource_json(
     project: &Project,
@@ -5403,6 +5515,20 @@ pub fn inspect_cluster_resource_json(
     namespace: &str,
     name: &str,
 ) -> Result<String, Error> {
+    inspect_cluster_resource_json_with_hint(project, cfg, kind, namespace, name, None)
+        .map(|(_, json)| json)
+}
+
+/// Like [`inspect_cluster_resource_json`], returning `(resolved_namespace, json)` and resolving
+/// the namespace across all namespaces when a namespaced resource is inspected with an empty namespace.
+pub fn inspect_cluster_resource_json_with_hint(
+    project: &Project,
+    cfg: &KubeConfigState,
+    kind: &str,
+    namespace: &str,
+    name: &str,
+    node_name_hint: Option<&str>,
+) -> Result<(String, String), Error> {
     if kind == "HelmRelease" {
         let mut base = Vec::new();
         if !cfg.kubeconfig.trim().is_empty() {
@@ -5476,7 +5602,7 @@ pub fn inspect_cluster_resource_json(
                 "values": values_json,
             }
         });
-        return Ok(wrapped.to_string());
+        return Ok((namespace.to_owned(), wrapped.to_string()));
     }
     let target_type = kind
         .strip_prefix("CR:")
@@ -5487,6 +5613,19 @@ pub fn inspect_cluster_resource_json(
     } else {
         kubectl_resource_info(kind)
     };
+    if !cluster_scoped
+        && namespace.is_empty()
+        && let Some(resolved) = resolve_resource_json_across_namespaces(
+            project,
+            cfg,
+            kind,
+            &target_type,
+            name,
+            node_name_hint,
+        )
+    {
+        return Ok(resolved);
+    }
     let mut args = if cluster_scoped || namespace.is_empty() {
         cfg.base_args(false)
     } else {
@@ -5506,10 +5645,217 @@ pub fn inspect_cluster_resource_json(
             "kubectl get resource json failed",
         )));
     }
-    Ok(out.stdout)
+    let resolved_ns = if cluster_scoped || !namespace.is_empty() {
+        namespace.to_owned()
+    } else {
+        serde_json::from_str::<Value>(&out.stdout)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/metadata/namespace")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default()
+    };
+    Ok((resolved_ns, out.stdout))
 }
 
-/// Fetches related pods (with CPU/Memory metrics), related child resources, and involved events for the Drawer.
+fn extract_owner_references(val: &Value) -> Vec<(String, String, String, bool)> {
+    let Some(arr) = val
+        .pointer("/metadata/ownerReferences")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut refs: Vec<(String, String, String, bool)> = arr
+        .iter()
+        .filter_map(|o| {
+            let kind = o.get("kind").and_then(Value::as_str)?.trim();
+            let name = o.get("name").and_then(Value::as_str)?.trim();
+            if kind.is_empty() || name.is_empty() {
+                return None;
+            }
+            let api_version = o
+                .get("apiVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let controller = o
+                .get("controller")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Some((kind.to_owned(), name.to_owned(), api_version, controller))
+        })
+        .collect();
+    // Place controller references ahead of non-controller references while preserving relative order.
+    refs.sort_by_key(|(_, _, _, ctrl)| !*ctrl);
+    refs
+}
+
+/// Walks `metadata.ownerReferences` upward (up to 4 hops) to discover the full parent resource
+/// hierarchy (e.g. `Deployment -> ReplicaSet` for a Pod, or `CronJob -> Job`), enriching each
+/// parent with its live `status` / `ready` summary and CRD name when applicable.
+pub fn resolve_parent_resources(
+    project: &Project,
+    cfg: &KubeConfigState,
+    kind: &str,
+    namespace: &str,
+    name: &str,
+    raw_json: &str,
+    known_crds: &[ClusterResource],
+) -> Vec<ParentResourceInfo> {
+    const MAX_DIRECT_OWNERS: usize = 4;
+    const MAX_OWNER_DEPTH: usize = 4;
+
+    let Ok(root_val) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let direct_owners = extract_owner_references(&root_val);
+    if direct_owners.is_empty() {
+        return Vec::new();
+    }
+
+    let effective_ns = if !namespace.is_empty() {
+        namespace
+    } else {
+        root_val
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+
+    let mut result: Vec<ParentResourceInfo> = Vec::new();
+    let mut emitted_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    for (o_kind, o_name, o_api_version, o_controller) in
+        direct_owners.into_iter().take(MAX_DIRECT_OWNERS)
+    {
+        let mut branch: Vec<ParentResourceInfo> = Vec::new();
+        let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+        visited.insert((kind.to_owned(), name.to_owned()));
+
+        let mut cur_kind = o_kind;
+        let mut cur_name = o_name;
+        let mut cur_api_version = o_api_version;
+        let mut cur_controller = o_controller;
+        let mut is_direct = true;
+
+        for _ in 0..MAX_OWNER_DEPTH {
+            if !visited.insert((cur_kind.clone(), cur_name.clone())) {
+                break;
+            }
+            let api_group = cur_api_version
+                .split_once('/')
+                .map(|(g, _)| g)
+                .unwrap_or("");
+            let (target_type, owner_cluster_scoped, crd_name) =
+                if let Some((_, plural, cs)) = k8s_api_endpoint_info(&cur_kind) {
+                    (plural.to_owned(), cs, String::new())
+                } else if let Some(crd) = known_crds.iter().find(|r| {
+                    r.kind == "CustomResourceDefinition"
+                        && r.ready.eq_ignore_ascii_case(&cur_kind)
+                        && (api_group.is_empty() || r.detail.eq_ignore_ascii_case(api_group))
+                }) {
+                    (
+                        crd.name.clone(),
+                        crd.status.eq_ignore_ascii_case("Cluster"),
+                        crd.name.clone(),
+                    )
+                } else {
+                    let target = if !api_group.is_empty() {
+                        format!("{}.{}", cur_kind.to_ascii_lowercase(), api_group)
+                    } else {
+                        cur_kind.to_ascii_lowercase()
+                    };
+                    let cs = matches!(
+                        cur_kind.as_str(),
+                        "Node" | "Namespace" | "PersistentVolume" | "StorageClass"
+                    );
+                    (target, cs, String::new())
+                };
+
+            let owner_ns = if owner_cluster_scoped {
+                String::new()
+            } else {
+                effective_ns.to_owned()
+            };
+
+            let mut info = ParentResourceInfo {
+                kind: cur_kind.clone(),
+                name: cur_name.clone(),
+                namespace: owner_ns.clone(),
+                api_version: cur_api_version.clone(),
+                controller: cur_controller,
+                status: String::new(),
+                ready: String::new(),
+                direct: is_direct,
+                crd_name,
+            };
+
+            let mut args = if owner_cluster_scoped || owner_ns.is_empty() {
+                cfg.base_args(false)
+            } else {
+                cfg.target_args(Some(&owner_ns))
+            };
+            args.extend([
+                "get".into(),
+                target_type,
+                cur_name.clone(),
+                "-o".into(),
+                "json".into(),
+            ]);
+
+            let mut next_owner: Option<(String, String, String, bool)> = None;
+            if let Ok(out) = run_kubectl_timed(project, &args, None, Some(4))
+                && out.status == Some(0)
+                && out.stdout.trim_start().starts_with('{')
+            {
+                if let Ok(raw_item) = serde_json::from_str::<RawResourceItem>(&out.stdout)
+                    && let Some(parsed) = parse_raw_resource_item(raw_item)
+                {
+                    info.status = parsed.status;
+                    info.ready = parsed.ready;
+                    if info.namespace.is_empty() && !parsed.namespace.is_empty() {
+                        info.namespace = parsed.namespace;
+                    }
+                }
+                if let Ok(owner_val) = serde_json::from_str::<Value>(&out.stdout) {
+                    next_owner = extract_owner_references(&owner_val).into_iter().next();
+                }
+            }
+
+            branch.push(info);
+            is_direct = false;
+
+            if let Some((nk, nn, nav, nc)) = next_owner {
+                cur_kind = nk;
+                cur_name = nn;
+                cur_api_version = nav;
+                cur_controller = nc;
+            } else {
+                break;
+            }
+        }
+
+        // Order top-level ancestor first (e.g. Deployment, then ReplicaSet).
+        branch.reverse();
+        for item in branch {
+            let key = (
+                item.kind.clone(),
+                item.namespace.clone(),
+                item.name.clone(),
+            );
+            if emitted_keys.insert(key) {
+                result.push(item);
+            }
+        }
+    }
+
+    result
+}
+
+/// Fetches related pods (with CPU/Memory metrics), related child resources, parent owner chain, and involved events for the Drawer.
 pub fn fetch_resource_extras(
     project: &Project,
     cfg: &KubeConfigState,
@@ -5517,6 +5863,19 @@ pub fn fetch_resource_extras(
     namespace: &str,
     name: &str,
     raw_json: &str,
+) -> Value {
+    fetch_resource_extras_with_crds(project, cfg, kind, namespace, name, raw_json, &[])
+}
+
+/// Like [`fetch_resource_extras`], using known CRDs from the cluster snapshot to link Custom Resource owners.
+pub fn fetch_resource_extras_with_crds(
+    project: &Project,
+    cfg: &KubeConfigState,
+    kind: &str,
+    namespace: &str,
+    name: &str,
+    raw_json: &str,
+    known_crds: &[ClusterResource],
 ) -> Value {
     let mut related_pods: Vec<ClusterResource> = Vec::new();
     let mut related_resources: Vec<ClusterResource> = Vec::new();
@@ -5774,6 +6133,12 @@ pub fn fetch_resource_extras(
         }
     }
 
+    let parent_resources = if kind != "Event" {
+        resolve_parent_resources(project, cfg, kind, namespace, name, raw_json, known_crds)
+    } else {
+        Vec::new()
+    };
+
     if kind != "Event" {
         let (_, cluster_scoped, _) = kubectl_resource_info(kind);
         let mut ev_args = if cluster_scoped || namespace.is_empty() {
@@ -5803,6 +6168,7 @@ pub fn fetch_resource_extras(
         "name": name,
         "relatedPods": related_pods,
         "relatedResources": related_resources,
+        "parentResources": parent_resources,
         "events": events,
     })
 }

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import type { ClusterEvent, ClusterResource, NodeDiskVolume, PodVolumeUsage } from "./types";
+import type { ClusterEvent, ClusterResource, NodeDiskVolume, ParentResourceInfo, PodVolumeUsage } from "./types";
 
 export interface ResourceDetailsProps {
   selectedResource: ClusterResource;
@@ -9,6 +9,7 @@ export interface ResourceDetailsProps {
   extraPods: ClusterResource[];
   extraResources: ClusterResource[];
   extraEvents: ClusterEvent[];
+  parentResources?: ParentResourceInfo[];
   nodeDiskVolumes?: NodeDiskVolume[];
   nodeDiskReason?: string;
   podVolumeUsages?: PodVolumeUsage[];
@@ -19,7 +20,7 @@ export interface ResourceDetailsProps {
   statusClass: (status: string) => string;
   onSelectNamespace: (ns: string) => void;
   onSelectKind?: (kind: string) => void;
-  onOpenResourceByRef: (kind: string, name: string, namespace?: string) => void;
+  onOpenResourceByRef: (kind: string, name: string, namespace?: string, crdName?: string) => void;
   onPortForward: (kind: string, namespace: string, name: string, port: string, openDialog?: boolean) => void;
 }
 
@@ -1275,6 +1276,198 @@ function PodVolumesSection({
   );
 }
 
+const CLUSTER_SCOPED_OWNER_KINDS = new Set([
+  "Node",
+  "Namespace",
+  "PersistentVolume",
+  "StorageClass",
+  "CustomResourceDefinition",
+  "ClusterRole",
+  "ClusterRoleBinding",
+  "IngressClass",
+  "PriorityClass",
+  "RuntimeClass",
+  "MutatingWebhookConfiguration",
+  "ValidatingWebhookConfiguration",
+]);
+
+function findMatchingCrdName(
+  kind: string,
+  apiVersion: string | undefined,
+  allResources: ClusterResource[],
+): string {
+  const group = apiVersion && apiVersion.includes("/") ? apiVersion.split("/")[0] : "";
+  const crd = allResources.find(
+    (r) =>
+      r.kind === "CustomResourceDefinition" &&
+      (r.ready || "").toLowerCase() === kind.toLowerCase() &&
+      (!group || (r.detail || "").toLowerCase() === group.toLowerCase()),
+  );
+  return crd?.name || "";
+}
+
+/**
+ * Resolves the parent workload / controller chain for a Pod (or any owned resource),
+ * ordered top-level ancestor first (e.g. Deployment -> ReplicaSet, CronJob -> Job).
+ */
+export function resolvePodParentChain(
+  selectedResource: ClusterResource,
+  drawerJson: any | null,
+  parentResources: ParentResourceInfo[] | undefined,
+  allResources: ClusterResource[],
+): ParentResourceInfo[] {
+  const effectiveNs = String(drawerJson?.metadata?.namespace || selectedResource.namespace || "");
+
+  const enrichFromSnapshot = (item: ParentResourceInfo): ParentResourceInfo => {
+    const clusterScoped = CLUSTER_SCOPED_OWNER_KINDS.has(item.kind);
+    const ns = clusterScoped ? "" : item.namespace || effectiveNs;
+    const match = allResources.find(
+      (r) => r.kind === item.kind && r.name === item.name && (clusterScoped || !ns || r.namespace === ns),
+    );
+    const crdName = item.crd_name || findMatchingCrdName(item.kind, item.api_version, allResources);
+    return {
+      ...item,
+      namespace: ns,
+      status: item.status || match?.status || "",
+      ready: item.ready || match?.ready || "",
+      crd_name: crdName,
+    };
+  };
+
+  if (Array.isArray(parentResources) && parentResources.length > 0) {
+    return parentResources.map(enrichFromSnapshot);
+  }
+
+  const rawOwners: Array<{ kind: string; name: string; apiVersion?: string; controller?: boolean }> =
+    Array.isArray(drawerJson?.metadata?.ownerReferences) && drawerJson.metadata.ownerReferences.length > 0
+      ? [...drawerJson.metadata.ownerReferences]
+          .filter((o: any) => o && typeof o.kind === "string" && o.kind && typeof o.name === "string" && o.name)
+          .sort((a: any, b: any) => Number(Boolean(b.controller)) - Number(Boolean(a.controller)))
+      : selectedResource.controlled_by_kind && selectedResource.controlled_by_name
+        ? [
+            {
+              kind: selectedResource.controlled_by_kind,
+              name: selectedResource.controlled_by_name,
+              controller: true,
+            },
+          ]
+        : [];
+
+  if (rawOwners.length === 0) return [];
+
+  const out: ParentResourceInfo[] = [];
+  const emitted = new Set<string>();
+
+  for (const owner of rawOwners) {
+    const branch: ParentResourceInfo[] = [];
+    const visited = new Set<string>([`${selectedResource.kind}/${selectedResource.name}`]);
+    let curKind = owner.kind;
+    let curName = owner.name;
+    let curApiVersion = owner.apiVersion || "";
+    let curController = Boolean(owner.controller);
+    let direct = true;
+
+    for (let depth = 0; depth < 4; depth++) {
+      const visitKey = `${curKind}/${curName}`;
+      if (visited.has(visitKey)) break;
+      visited.add(visitKey);
+
+      const clusterScoped = CLUSTER_SCOPED_OWNER_KINDS.has(curKind);
+      const ns = clusterScoped ? "" : effectiveNs;
+      const match = allResources.find(
+        (r) => r.kind === curKind && r.name === curName && (clusterScoped || !ns || r.namespace === ns),
+      );
+      branch.push({
+        kind: curKind,
+        name: curName,
+        namespace: ns,
+        api_version: curApiVersion,
+        controller: curController,
+        status: match?.status || "",
+        ready: match?.ready || "",
+        direct,
+        crd_name: findMatchingCrdName(curKind, curApiVersion, allResources),
+      });
+      direct = false;
+
+      if (match?.controlled_by_kind && match?.controlled_by_name) {
+        curKind = match.controlled_by_kind;
+        curName = match.controlled_by_name;
+        curApiVersion = "";
+        curController = true;
+      } else {
+        break;
+      }
+    }
+
+    branch.reverse();
+    for (const entry of branch) {
+      const key = `${entry.kind}:${entry.namespace}/${entry.name}`;
+      if (!emitted.has(key)) {
+        emitted.add(key);
+        out.push(entry);
+      }
+    }
+  }
+
+  return out;
+}
+
+function PodParentResourceSection({
+  parents,
+  hasLoadedJson,
+  statusClass,
+  onOpenResourceByRef,
+}: {
+  parents: ParentResourceInfo[];
+  hasLoadedJson: boolean;
+  statusClass: (status: string) => string;
+  onOpenResourceByRef: (kind: string, name: string, namespace?: string, crdName?: string) => void;
+}) {
+  if (parents.length === 0 && !hasLoadedJson) return null;
+
+  return (
+    <div className="fl-parent-section" data-section="parent-resource">
+      <DrawerSectionBanner>Parent Resource</DrawerSectionBanner>
+      {parents.length === 0 ? (
+        <DrawerRow name="Controller">
+          <span style={{ color: "var(--fl-fg-muted)" }}>None (Standalone Pod)</span>
+        </DrawerRow>
+      ) : (
+        parents.map((p, idx) => {
+          const isSubController = idx > 0 && Boolean(p.direct);
+          return (
+            <DrawerRow
+              key={`${p.kind}:${p.namespace}/${p.name}`}
+              name={isSubController ? <span className="fl-parent-sub-kind">↳ {p.kind}</span> : p.kind}
+            >
+              <div className="fl-parent-row-val">
+                <button
+                  type="button"
+                  className="fl-parent-link fl-link-teal"
+                  title={`Open ${p.kind} ${p.name}`}
+                  onClick={() => onOpenResourceByRef(p.kind, p.name, p.namespace || undefined, p.crd_name || undefined)}
+                >
+                  <span className="fl-parent-link-name">{p.name}</span>
+                  <span className="fl-parent-jump-icon" aria-hidden="true">
+                    ↗
+                  </span>
+                </button>
+                {(p.ready || p.status) && (
+                  <span className="fl-parent-meta">
+                    {p.ready && <span className="fl-chip">{p.ready}</span>}
+                    {p.status && <span className={`fl-status-text ${statusClass(p.status)}`}>{p.status}</span>}
+                  </span>
+                )}
+              </div>
+            </DrawerRow>
+          );
+        })
+      )}
+    </div>
+  );
+}
+
 export function ResourceDetails({
   selectedResource,
   drawerJson,
@@ -1283,6 +1476,7 @@ export function ResourceDetails({
   extraPods,
   extraResources,
   extraEvents,
+  parentResources,
   nodeDiskVolumes,
   nodeDiskReason,
   podVolumeUsages,
@@ -1304,6 +1498,7 @@ export function ResourceDetails({
   const spec = drawerJson?.spec || {};
   const st = drawerJson?.status || {};
   const kind = selectedResource.kind;
+  const effectiveNamespace = String(meta.namespace || selectedResource.namespace || "");
 
   const labelsEntries: Array<[string, string]> = meta.labels
     ? Object.entries(meta.labels)
@@ -1317,7 +1512,7 @@ export function ResourceDetails({
         .map(([k, v]) => [k, String(v)] as [string, string])
     : [];
   const finalizers: string[] = meta.finalizers || [];
-  const owners: Array<{ kind: string; name: string }> =
+  const owners: Array<{ kind: string; name: string; apiVersion?: string }> =
     meta.ownerReferences ||
     (selectedResource.controlled_by_kind
       ? [
@@ -1327,6 +1522,10 @@ export function ResourceDetails({
           },
         ]
       : []);
+  const podParentChain = useMemo(
+    () => (kind === "Pod" ? resolvePodParentChain(selectedResource, drawerJson, parentResources, allResources) : []),
+    [kind, selectedResource, drawerJson, parentResources, allResources],
+  );
   const managedFields: Array<{
     manager?: string;
     operation?: string;
@@ -1344,12 +1543,12 @@ export function ResourceDetails({
       return allResources.filter(
         (r) =>
           r.kind === "Pod" &&
-          r.namespace === selectedResource.namespace &&
+          r.namespace === effectiveNamespace &&
           (r.controlled_by_name === selectedResource.name || r.name.startsWith(`${selectedResource.name}-`)),
       );
     }
     return [];
-  }, [extraPods, allResources, kind, selectedResource.name, selectedResource.namespace]);
+  }, [extraPods, allResources, kind, selectedResource.name, effectiveNamespace]);
 
   // Resolve related events for the bottom Events section
   const objectEvents = useMemo(() => {
@@ -1358,9 +1557,9 @@ export function ResourceDetails({
       (ev) =>
         ev.object === selectedResource.name &&
         (!ev.kind || ev.kind === selectedResource.kind) &&
-        (!selectedResource.namespace || ev.namespace === selectedResource.namespace),
+        (!effectiveNamespace || ev.namespace === effectiveNamespace),
     );
-  }, [extraEvents, allEvents, selectedResource.name, selectedResource.kind, selectedResource.namespace]);
+  }, [extraEvents, allEvents, selectedResource.name, selectedResource.kind, effectiveNamespace]);
 
   const selectors = extractSelectors(spec);
   const nodeSelectors = extractNodeSelectors(spec);
@@ -1374,10 +1573,10 @@ export function ResourceDetails({
       <DrawerRow name="Created">{formatCreatedDetailed(meta.creationTimestamp || selectedResource.age)}</DrawerRow>
       {meta.deletionTimestamp && <DrawerRow name="Deleted">{formatCreatedDetailed(meta.deletionTimestamp)}</DrawerRow>}
       <DrawerRow name="Name">{meta.name || selectedResource.name}</DrawerRow>
-      {selectedResource.namespace && (
+      {effectiveNamespace && (
         <DrawerRow name="Namespace">
-          <span className="fl-link-teal" onClick={() => onSelectNamespace(selectedResource.namespace)}>
-            {selectedResource.namespace}
+          <span className="fl-link-teal" onClick={() => onSelectNamespace(effectiveNamespace)}>
+            {effectiveNamespace}
           </span>
         </DrawerRow>
       )}
@@ -1416,17 +1615,20 @@ export function ResourceDetails({
       )}
       {owners.length > 0 && (
         <DrawerRow name="Controlled By">
-          {owners.map((o, i) => (
-            <div key={i}>
-              {o.kind}{" "}
-              <span
-                className="fl-link-teal"
-                onClick={() => onOpenResourceByRef(o.kind, o.name, selectedResource.namespace)}
-              >
-                {o.name}
-              </span>
-            </div>
-          ))}
+          {owners.map((o, i) => {
+            const ownerCrd = findMatchingCrdName(o.kind, o.apiVersion, allResources);
+            return (
+              <div key={i}>
+                {o.kind}{" "}
+                <span
+                  className="fl-link-teal"
+                  onClick={() => onOpenResourceByRef(o.kind, o.name, effectiveNamespace, ownerCrd || undefined)}
+                >
+                  {o.name}
+                </span>
+              </div>
+            );
+          })}
         </DrawerRow>
       )}
       {managedFields.length > 0 && (
@@ -1665,7 +1867,7 @@ export function ResourceDetails({
               <span
                 className="fl-link-teal"
                 onClick={() =>
-                  onOpenResourceByRef("ServiceAccount", spec.serviceAccountName, selectedResource.namespace)
+                  onOpenResourceByRef("ServiceAccount", spec.serviceAccountName, effectiveNamespace)
                 }
               >
                 {spec.serviceAccountName}
@@ -1710,12 +1912,19 @@ export function ResourceDetails({
           <AffinitiesDrawerRow affinity={affinity} />
           <ConditionsDrawerRow conditions={st.conditions} />
 
+          <PodParentResourceSection
+            parents={podParentChain}
+            hasLoadedJson={Boolean(drawerJson)}
+            statusClass={statusClass}
+            onOpenResourceByRef={onOpenResourceByRef}
+          />
+
           <PodContainerSection
             containers={spec.initContainers || []}
             containerStatuses={st.initContainerStatuses || []}
             isInit={true}
             podName={selectedResource.name}
-            namespace={selectedResource.namespace}
+            namespace={effectiveNamespace}
             onOpenResourceByRef={onOpenResourceByRef}
             onPortForward={onPortForward}
           />
@@ -1724,7 +1933,7 @@ export function ResourceDetails({
             containerStatuses={st.containerStatuses || []}
             isInit={false}
             podName={selectedResource.name}
-            namespace={selectedResource.namespace}
+            namespace={effectiveNamespace}
             onOpenResourceByRef={onOpenResourceByRef}
             onPortForward={onPortForward}
           />
@@ -1739,7 +1948,7 @@ export function ResourceDetails({
             volumeUsages={podVolumeUsages}
             selectedChartVolume={selectedChartVolume}
             onSelectChartVolume={onSelectChartVolume}
-            namespace={selectedResource.namespace}
+            namespace={effectiveNamespace}
             onOpenResourceByRef={onOpenResourceByRef}
           />
         </>
