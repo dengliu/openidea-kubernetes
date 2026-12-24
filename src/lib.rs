@@ -4555,7 +4555,7 @@ aks-gpu-002   Ready,SchedulingDisabled   control-plane   31d   v1.31.2   10.10.1
                 r#"{"kind":"PodList","metadata":{"resourceVersion":"7701"},"items":[{"metadata":{"name":"web-0","namespace":"production","resourceVersion":"7700","creationTimestamp":"2026-11-11T10:00:00Z"},"spec":{"containers":[{"name":"app"}]},"status":{"phase":"Running"}}]}"#.to_owned()
             } else if joined.contains("/api/v1/pods?limit=100") {
                 r#"{"kind":"PodList","metadata":{"resourceVersion":"8801","continue":"tok-2","remainingItemCount":52000},"items":[{"metadata":{"name":"huge-0","namespace":"ns1","creationTimestamp":"2026-11-11T10:00:00Z"},"status":{"phase":"Running"}}]}"#.to_owned()
-            } else if joined.contains("get pod huge-0 -o json") {
+            } else if joined.contains("get -o json -- pod huge-0") {
                 r#"{"kind":"Pod","metadata":{"name":"huge-0","namespace":"ns1","resourceVersion":"8805"},"status":{"phase":"Running"}}"#.to_owned()
             } else {
                 String::new()
@@ -7542,16 +7542,25 @@ container_fs_writes_bytes_total{container="",device="/dev/nvme0n1",id="/",image=
                 && joined.contains("metadata.name%3Dagent-pod-1%2Cspec.nodeName%3Dworker-01")
             {
                 r#"{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"agent-pod-1","namespace":"monitoring","resourceVersion":"501","ownerReferences":[{"apiVersion":"apps/v1","kind":"DaemonSet","name":"log-agent","controller":true}]},"spec":{"nodeName":"worker-01"},"status":{"phase":"Running"}}]}"#.to_owned()
-            } else if joined.contains("get daemonsets log-agent") && joined.contains("-n monitoring")
+            } else if joined.contains("get -o json -- daemonsets log-agent")
+                && joined.contains("-n monitoring")
             {
                 r#"{"apiVersion":"apps/v1","kind":"DaemonSet","metadata":{"name":"log-agent","namespace":"monitoring"},"status":{"desiredNumberScheduled":12,"numberReady":12}}"#.to_owned()
-            } else if joined.contains("get pod web-7d9f8-abc") && joined.contains("-n prod") {
+            } else if joined.contains("get -o json -- pod web-7d9f8-abc")
+                && joined.contains("-n prod")
+            {
                 r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web-7d9f8-abc","namespace":"prod","resourceVersion":"701","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"web-7d9f8","controller":true}]},"spec":{"nodeName":"worker-02"},"status":{"phase":"Running"}}"#.to_owned()
-            } else if joined.contains("get replicasets web-7d9f8") && joined.contains("-n prod") {
+            } else if joined.contains("get -o json -- replicasets web-7d9f8")
+                && joined.contains("-n prod")
+            {
                 r#"{"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"web-7d9f8","namespace":"prod","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"web","controller":true}]},"spec":{"replicas":3},"status":{"readyReplicas":3}}"#.to_owned()
-            } else if joined.contains("get deployments web") && joined.contains("-n prod") {
+            } else if joined.contains("get -o json -- deployments web")
+                && joined.contains("-n prod")
+            {
                 r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web","namespace":"prod"},"spec":{"replicas":3},"status":{"readyReplicas":3,"updatedReplicas":3}}"#.to_owned()
-            } else if joined.contains("get pod standalone-1") && joined.contains("-n prod") {
+            } else if joined.contains("get -o json -- pod standalone-1")
+                && joined.contains("-n prod")
+            {
                 r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"standalone-1","namespace":"prod","resourceVersion":"801"},"spec":{"nodeName":"worker-02"},"status":{"phase":"Running"}}"#.to_owned()
             } else if joined.contains("get events") {
                 r#"{"items":[]}"#.to_owned()
@@ -7668,5 +7677,129 @@ container_fs_writes_bytes_total{container="",device="/dev/nvme0n1",id="/",image=
             standalone_extras["parentResources"].as_array().unwrap().len(),
             0
         );
+    }
+
+    #[test]
+    fn owner_references_and_inspect_reject_kubectl_flag_injection() {
+        use std::sync::{Arc, Mutex};
+
+        let seen_cmds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen_cmds.clone();
+
+        let host = install_mock_with_kubectl();
+        host.on_process("kubectl", move |args, _stdin| {
+            seen_cb.lock().unwrap().push(args.to_vec());
+            let joined = args.join(" ");
+            let stdout = if joined.contains("config view") {
+                KUBECONFIG_JSON.to_owned()
+            } else if joined.contains("get -o json -- pod victim-pod") && joined.contains("-n prod")
+            {
+                r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"victim-pod","namespace":"prod","resourceVersion":"901","ownerReferences":[{"apiVersion":"v1","kind":"Pod","name":"--server=https://attacker.example","controller":true},{"apiVersion":"apps/v1","kind":"--token=leak","name":"legit"},{"apiVersion":"--server=https://attacker.example/v1","kind":"Widget","name":"w1"},{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"bad/name=1"},{"apiVersion":"apps/v1","kind":"StatefulSet","name":"safe-sts","controller":false}]},"status":{"phase":"Running"}}"#.to_owned()
+            } else if joined.contains("get -o json -- statefulsets safe-sts")
+                && joined.contains("-n prod")
+            {
+                r#"{"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"name":"safe-sts","namespace":"prod"},"spec":{"replicas":2},"status":{"readyReplicas":2}}"#.to_owned()
+            } else if joined.contains("get events") {
+                r#"{"items":[]}"#.to_owned()
+            } else {
+                String::new()
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout,
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = KubernetesPlugin::default();
+
+        // 1. Inspecting a Pod with malicious ownerReferences never passes flag-like values to kubectl
+        //    and still resolves the legitimate StatefulSet sibling using `get -o json --`.
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"inspect-json","kind":"Pod","namespace":"prod","name":"victim-pod"}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+
+        let extras: Value = serde_json::from_str(
+            &host
+                .view_messages()
+                .into_iter()
+                .rev()
+                .find(|(_, raw)| raw.contains(r#""op":"resource-extras""#) && raw.contains("victim-pod"))
+                .expect("victim-pod resource-extras")
+                .1,
+        )
+        .unwrap();
+        let parents = extras["parentResources"].as_array().unwrap();
+        assert_eq!(parents.len(), 1);
+        assert_eq!(parents[0]["kind"], "StatefulSet");
+        assert_eq!(parents[0]["name"], "safe-sts");
+        assert_eq!(parents[0]["ready"], "2/2");
+
+        {
+            let cmds = seen_cmds.lock().unwrap();
+            assert!(
+                !cmds.iter().any(|args| args.iter().any(|a| {
+                    a.contains("attacker.example") || a.contains("--token") || a.contains("bad/name")
+                })),
+                "malicious ownerReferences must never be passed to kubectl: {cmds:?}"
+            );
+            let sts_cmd = cmds
+                .iter()
+                .find(|args| args.iter().any(|a| a == "safe-sts"))
+                .expect("safe-sts kubectl get");
+            let dash_idx = sts_cmd
+                .iter()
+                .position(|a| a == "--")
+                .expect("option terminator `--` before positional args");
+            assert_eq!(sts_cmd[dash_idx + 1], "statefulsets");
+            assert_eq!(sts_cmd[dash_idx + 2], "safe-sts");
+        }
+
+        // 2. Direct inspect-json / inspect with flag-injected kind, name, or namespace rejects before calling kubectl
+        seen_cmds.lock().unwrap().clear();
+        for bad_msg in [
+            r#"{"op":"inspect-json","kind":"Pod","namespace":"prod","name":"--server=https://attacker.example"}"#,
+            r#"{"op":"inspect-json","kind":"--server=https://attacker.example","namespace":"","name":"x"}"#,
+            r#"{"op":"inspect-json","kind":"CR:--server=https://attacker.example","namespace":"","name":"x"}"#,
+            r#"{"op":"inspect-json","kind":"Pod","namespace":"--server=https://attacker.example","name":"x"}"#,
+            r#"{"op":"inspect","kind":"Pod","namespace":"prod","name":"--server=https://attacker.example","yaml":true}"#,
+        ] {
+            plugin
+                .handle(
+                    VIEW_ID,
+                    ViewEvent::Message(bad_msg.into()),
+                    &host.invocation(),
+                )
+                .unwrap();
+        }
+        let cmds_after_bad: Vec<Vec<String>> = seen_cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|args| !args.iter().any(|a| a == "config"))
+            .cloned()
+            .collect();
+        assert!(
+            cmds_after_bad.is_empty(),
+            "rejected inspect inputs must not invoke kubectl: {cmds_after_bad:?}"
+        );
+
+        // 3. Validator edge cases: allow RBAC colon names and CRD types, reject flags / slashes / control chars
+        assert!(kubectl::is_valid_k8s_resource_name("system:kube-scheduler"));
+        assert!(kubectl::is_valid_k8s_resource_type("rollouts.argoproj.io"));
+        assert!(!kubectl::is_valid_k8s_resource_name("--server=https://evil"));
+        assert!(!kubectl::is_valid_k8s_resource_name("-n"));
+        assert!(!kubectl::is_valid_k8s_resource_type("-o"));
+        assert!(!kubectl::is_valid_k8s_resource_type("pods/exec"));
+        assert!(!kubectl::is_valid_k8s_kind("--server"));
+        assert!(!kubectl::is_valid_k8s_api_group("-evil.io"));
+        assert!(!kubectl::is_valid_k8s_api_version("apps/v1/extra"));
     }
 }

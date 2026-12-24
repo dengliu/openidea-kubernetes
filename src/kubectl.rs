@@ -5363,6 +5363,83 @@ pub fn fetch_pod_logs(
     Ok(out.stdout)
 }
 
+/// Validates a Kubernetes `Kind` identifier (ASCII PascalCase alphanumeric, starting with a letter).
+pub(crate) fn is_valid_k8s_kind(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Validates a Kubernetes API group (empty for core `v1`, or RFC 1123 lowercase DNS subdomain).
+pub(crate) fn is_valid_k8s_api_group(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() <= 253
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+}
+
+/// Validates a Kubernetes `apiVersion` (empty, core version like `v1`, or `<group>/<version>`).
+pub(crate) fn is_valid_k8s_api_version(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    let is_ver = |v: &str| {
+        !v.is_empty()
+            && v.len() <= 64
+            && v.as_bytes()[0].is_ascii_alphanumeric()
+            && v.bytes().all(|b| b.is_ascii_alphanumeric())
+    };
+    match s.split_once('/') {
+        Some((group, ver)) => !group.is_empty() && is_valid_k8s_api_group(group) && is_ver(ver),
+        None => is_ver(s),
+    }
+}
+
+/// Validates a `kubectl` resource type token (e.g. `pods`, `deployments`, `rollouts.argoproj.io`).
+/// Rejects leading `-`, `/`, `=`, `,`, whitespace, and control characters to prevent flag or path injection.
+pub(crate) fn is_valid_k8s_resource_type(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 253
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+/// Validates a Kubernetes object `metadata.name` before passing it to `kubectl` or `fieldSelector`.
+/// Allows standard DNS subdomain names plus `:` / `_` used by RBAC objects (`system:kube-scheduler`),
+/// while rejecting leading `-`, `/`, `=`, `,`, whitespace, and control characters.
+pub(crate) fn is_valid_k8s_resource_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 253
+        && bytes[0] != b'-'
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':'))
+}
+
+/// Validates a Kubernetes namespace name (RFC 1123 DNS label).
+pub(crate) fn is_valid_k8s_namespace(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
 /// Runs `kubectl describe <kind> <name>` or `kubectl get <kind> <name> -o yaml`.
 pub fn inspect_cluster_resource(
     project: &Project,
@@ -5373,6 +5450,12 @@ pub fn inspect_cluster_resource(
     as_yaml: bool,
 ) -> Result<String, Error> {
     if kind == "HelmRelease" {
+        if !is_valid_k8s_resource_name(name) {
+            return Err(Error::Invalid(format!("invalid Helm release name: {name}")));
+        }
+        if !namespace.is_empty() && !is_valid_k8s_namespace(namespace) {
+            return Err(Error::Invalid(format!("invalid namespace: {namespace}")));
+        }
         return fetch_helm_release_detail(
             project,
             cfg,
@@ -5385,6 +5468,21 @@ pub fn inspect_cluster_resource(
         .strip_prefix("CR:")
         .unwrap_or(kind)
         .to_ascii_lowercase();
+    if !is_valid_k8s_resource_type(&target_type) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes resource type: {kind}"
+        )));
+    }
+    if !is_valid_k8s_resource_name(name) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes resource name: {name}"
+        )));
+    }
+    if !namespace.is_empty() && !is_valid_k8s_namespace(namespace) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes namespace: {namespace}"
+        )));
+    }
     let (_, cluster_scoped, _) = if kind.starts_with("CR:") {
         ("cr", namespace.is_empty(), false)
     } else {
@@ -5393,6 +5491,7 @@ pub fn inspect_cluster_resource(
     let resolved_ns = if !cluster_scoped && namespace.is_empty() {
         resolve_resource_json_across_namespaces(project, cfg, kind, &target_type, name, None)
             .map(|(ns, _)| ns)
+            .filter(|ns| is_valid_k8s_namespace(ns))
             .unwrap_or_default()
     } else {
         namespace.to_owned()
@@ -5405,13 +5504,19 @@ pub fn inspect_cluster_resource(
     if as_yaml {
         args.extend([
             "get".into(),
-            target_type,
-            name.to_owned(),
             "-o".into(),
             "yaml".into(),
+            "--".into(),
+            target_type,
+            name.to_owned(),
         ]);
     } else {
-        args.extend(["describe".into(), target_type, name.to_owned()]);
+        args.extend([
+            "describe".into(),
+            "--".into(),
+            target_type,
+            name.to_owned(),
+        ]);
     }
     let out = run_kubectl(project, &args, None)?;
     if out.status != Some(0) {
@@ -5433,6 +5538,10 @@ fn resolve_resource_json_across_namespaces(
     name: &str,
     node_name_hint: Option<&str>,
 ) -> Option<(String, String)> {
+    if !is_valid_k8s_resource_type(target_type) || !is_valid_k8s_resource_name(name) {
+        return None;
+    }
+
     let parse_first_item = |stdout: &str| -> Option<(String, String)> {
         let mut root: Value = serde_json::from_str(stdout).ok()?;
         let items = root.get_mut("items")?.as_array_mut()?;
@@ -5453,6 +5562,7 @@ fn resolve_resource_json_across_namespaces(
         let resolved_ns = item
             .pointer("/metadata/namespace")
             .and_then(Value::as_str)
+            .filter(|ns| is_valid_k8s_namespace(ns))
             .unwrap_or("")
             .to_owned();
         let serialized = serde_json::to_string(&item).ok()?;
@@ -5462,7 +5572,9 @@ fn resolve_resource_json_across_namespaces(
     if let Some((api_prefix, plural, false)) = k8s_api_endpoint_info(kind) {
         let mut selectors: Vec<String> = Vec::new();
         if kind == "Pod"
-            && let Some(node) = node_name_hint.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(node) = node_name_hint
+                .map(str::trim)
+                .filter(|s| is_valid_k8s_resource_name(s))
         {
             selectors.push(format!("metadata.name={name},spec.nodeName={node}"));
         }
@@ -5489,12 +5601,13 @@ fn resolve_resource_json_across_namespaces(
     let mut list_args = cfg.base_args(false);
     list_args.extend([
         "get".into(),
-        target_type.to_owned(),
         "-A".into(),
         "--field-selector".into(),
         format!("metadata.name={name}"),
         "-o".into(),
         "json".into(),
+        "--".into(),
+        target_type.to_owned(),
     ]);
     if let Ok(out) = run_kubectl_timed(project, &list_args, None, Some(5))
         && out.status == Some(0)
@@ -5530,6 +5643,12 @@ pub fn inspect_cluster_resource_json_with_hint(
     node_name_hint: Option<&str>,
 ) -> Result<(String, String), Error> {
     if kind == "HelmRelease" {
+        if !is_valid_k8s_resource_name(name) {
+            return Err(Error::Invalid(format!("invalid Helm release name: {name}")));
+        }
+        if !namespace.is_empty() && !is_valid_k8s_namespace(namespace) {
+            return Err(Error::Invalid(format!("invalid namespace: {namespace}")));
+        }
         let mut base = Vec::new();
         if !cfg.kubeconfig.trim().is_empty() {
             base.push(format!("--kubeconfig={}", cfg.kubeconfig.trim()));
@@ -5542,7 +5661,13 @@ pub fn inspect_cluster_resource_json_with_hint(
             base.push(namespace.trim().to_owned());
         }
         let mut status_args = base.clone();
-        status_args.extend(["status".into(), name.to_owned(), "-o".into(), "json".into()]);
+        status_args.extend([
+            "status".into(),
+            "-o".into(),
+            "json".into(),
+            "--".into(),
+            name.to_owned(),
+        ]);
         let status_json: Value = project
             .run_process("helm", &status_args, None)
             .ok()
@@ -5554,9 +5679,10 @@ pub fn inspect_cluster_resource_json_with_hint(
         val_args.extend([
             "get".into(),
             "values".into(),
-            name.to_owned(),
             "-o".into(),
             "json".into(),
+            "--".into(),
+            name.to_owned(),
         ]);
         let values_json: Value = project
             .run_process("helm", &val_args, None)
@@ -5608,6 +5734,21 @@ pub fn inspect_cluster_resource_json_with_hint(
         .strip_prefix("CR:")
         .unwrap_or(kind)
         .to_ascii_lowercase();
+    if !is_valid_k8s_resource_type(&target_type) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes resource type: {kind}"
+        )));
+    }
+    if !is_valid_k8s_resource_name(name) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes resource name: {name}"
+        )));
+    }
+    if !namespace.is_empty() && !is_valid_k8s_namespace(namespace) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes namespace: {namespace}"
+        )));
+    }
     let (_, cluster_scoped, _) = if kind.starts_with("CR:") {
         ("cr", namespace.is_empty(), false)
     } else {
@@ -5633,10 +5774,11 @@ pub fn inspect_cluster_resource_json_with_hint(
     };
     args.extend([
         "get".into(),
-        target_type,
-        name.to_owned(),
         "-o".into(),
         "json".into(),
+        "--".into(),
+        target_type,
+        name.to_owned(),
     ]);
     let out = run_kubectl(project, &args, None)?;
     if out.status != Some(0) {
@@ -5672,20 +5814,27 @@ fn extract_owner_references(val: &Value) -> Vec<(String, String, String, bool)> 
         .filter_map(|o| {
             let kind = o.get("kind").and_then(Value::as_str)?.trim();
             let name = o.get("name").and_then(Value::as_str)?.trim();
-            if kind.is_empty() || name.is_empty() {
-                return None;
-            }
             let api_version = o
                 .get("apiVersion")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .trim()
-                .to_owned();
+                .trim();
+            if !is_valid_k8s_kind(kind)
+                || !is_valid_k8s_resource_name(name)
+                || !is_valid_k8s_api_version(api_version)
+            {
+                return None;
+            }
             let controller = o
                 .get("controller")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            Some((kind.to_owned(), name.to_owned(), api_version, controller))
+            Some((
+                kind.to_owned(),
+                name.to_owned(),
+                api_version.to_owned(),
+                controller,
+            ))
         })
         .collect();
     // Place controller references ahead of non-controller references while preserving relative order.
@@ -5749,6 +5898,12 @@ pub fn resolve_parent_resources(
                 .split_once('/')
                 .map(|(g, _)| g)
                 .unwrap_or("");
+            if !is_valid_k8s_kind(&cur_kind)
+                || !is_valid_k8s_api_group(api_group)
+                || !is_valid_k8s_resource_name(&cur_name)
+            {
+                break;
+            }
             let (target_type, owner_cluster_scoped, crd_name) =
                 if let Some((_, plural, cs)) = k8s_api_endpoint_info(&cur_kind) {
                     (plural.to_owned(), cs, String::new())
@@ -5774,12 +5929,18 @@ pub fn resolve_parent_resources(
                     );
                     (target, cs, String::new())
                 };
+            if !is_valid_k8s_resource_type(&target_type) {
+                break;
+            }
 
             let owner_ns = if owner_cluster_scoped {
                 String::new()
             } else {
                 effective_ns.to_owned()
             };
+            if !owner_ns.is_empty() && !is_valid_k8s_namespace(&owner_ns) {
+                break;
+            }
 
             let mut info = ParentResourceInfo {
                 kind: cur_kind.clone(),
@@ -5800,10 +5961,11 @@ pub fn resolve_parent_resources(
             };
             args.extend([
                 "get".into(),
-                target_type,
-                cur_name.clone(),
                 "-o".into(),
                 "json".into(),
+                "--".into(),
+                target_type,
+                cur_name.clone(),
             ]);
 
             let mut next_owner: Option<(String, String, String, bool)> = None;
@@ -6139,7 +6301,11 @@ pub fn fetch_resource_extras_with_crds(
         Vec::new()
     };
 
-    if kind != "Event" {
+    if kind != "Event"
+        && is_valid_k8s_resource_name(name)
+        && (is_valid_k8s_kind(kind) || kind.starts_with("CR:"))
+        && (namespace.is_empty() || is_valid_k8s_namespace(namespace))
+    {
         let (_, cluster_scoped, _) = kubectl_resource_info(kind);
         let mut ev_args = if cluster_scoped || namespace.is_empty() {
             cfg.base_args(false)
