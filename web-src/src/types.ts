@@ -106,6 +106,18 @@ export interface ClusterResource {
   labels?: string[];
 }
 
+export interface ParentResourceInfo {
+  kind: string;
+  name: string;
+  namespace: string;
+  api_version?: string;
+  controller?: boolean;
+  status?: string;
+  ready?: string;
+  direct?: boolean;
+  crd_name?: string;
+}
+
 export interface ClusterEvent {
   kind: string;
   object: string;

@@ -1453,6 +1453,51 @@ button.fl-container-menu-item {
   font-weight: 500;
 }
 
+.fl-parent-row-val {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fl-parent-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fl-parent-link-name {
+  word-break: break-word;
+}
+
+.fl-parent-jump-icon {
+  font-size: 11px;
+  opacity: 0.72;
+  line-height: 1;
+}
+
+.fl-parent-link:hover .fl-parent-jump-icon {
+  opacity: 1;
+}
+
+.fl-parent-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.fl-parent-sub-kind {
+  padding-left: 8px;
+  opacity: 0.85;
+}
+
 .fl-line-progress {
   width: 100%;
   height: 5px;
