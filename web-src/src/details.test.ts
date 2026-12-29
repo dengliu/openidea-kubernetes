@@ -25,6 +25,11 @@ import {
   NS_VIEWPORT_HEIGHT,
   parseNodeMetricRatio,
   pruneSnapshotToNamespaceScope,
+  resolveBannerOnDetailMessage,
+  resolveBannerOnDrawerClose,
+  resolveBannerOnDrawerOpen,
+  resolveBannerOnResourceLoaded,
+  resolveBannerOnState,
   resolveNavigableTargetCategory,
   resolveSelectedNamespaces,
   shouldRunClusterGroundTruthSearch,
@@ -55,6 +60,7 @@ import {
   MAX_TRACKED_METRICS_SCOPES,
   niceAxisTicks,
   pushResourceMetricsSample,
+  reconcileResourceMetricsUid,
   resourceMetricsScope,
 } from "./resourceMetrics";
 
@@ -1172,5 +1178,156 @@ describe("ResourceDetails helpers", () => {
       category: null,
       resourceKind: "UnknownWidget",
     });
+  });
+
+  it("auto-clears stale NotFound and snapshot banners on recovery while preserving active action errors", () => {
+    const podKey = "Pod:analytics/worker-02";
+
+    // 1. inspect-json NotFound sets a resource-scoped sticky banner, survives background state polls,
+    //    and auto-clears as soon as the recreated pod loads via resource-json or watch-delta
+    const notFound = resolveBannerOnDetailMessage(
+      null,
+      {
+        banner: 'Error from server (NotFound): pods "worker-02" not found',
+        error: true,
+        sourceOp: "inspect-json",
+        kind: "Pod",
+        namespace: "analytics",
+        name: "worker-02",
+        context: "prod-east",
+      },
+      "prod-east",
+      true,
+      podKey,
+    );
+    expect(notFound).toEqual({
+      text: 'Error from server (NotFound): pods "worker-02" not found',
+      isError: true,
+      sticky: true,
+      source: "resource",
+      sourceOp: "inspect-json",
+      resourceKey: podKey,
+    });
+    expect(resolveBannerOnState(notFound, null)).toEqual(notFound);
+    expect(resolveBannerOnResourceLoaded(notFound, "Pod", "analytics", "worker-02")).toBeNull();
+
+    // 2. Closing the drawer or opening another resource clears stale inspect/NotFound banners
+    expect(resolveBannerOnDrawerClose(notFound)).toBeNull();
+    expect(resolveBannerOnDrawerOpen(notFound)).toBeNull();
+
+    // 3. Stale inspect-json errors for a closed drawer, different resource, or previous context are ignored
+    expect(
+      resolveBannerOnDetailMessage(
+        null,
+        {
+          banner: 'Error from server (NotFound): pods "worker-02" not found',
+          error: true,
+          sourceOp: "inspect-json",
+          kind: "Pod",
+          namespace: "analytics",
+          name: "worker-02",
+          context: "prod-east",
+        },
+        "prod-east",
+        false,
+        podKey,
+      ),
+    ).toBeNull();
+    expect(
+      resolveBannerOnDetailMessage(
+        null,
+        {
+          banner: 'Error from server (NotFound): pods "worker-02" not found',
+          error: true,
+          sourceOp: "inspect-json",
+          kind: "Pod",
+          namespace: "analytics",
+          name: "worker-02",
+          context: "prod-east",
+        },
+        "prod-east",
+        true,
+        "Pod:analytics/worker-03",
+      ),
+    ).toBeNull();
+    expect(
+      resolveBannerOnDetailMessage(
+        null,
+        {
+          banner: 'Error from server (NotFound): pods "worker-02" not found',
+          error: true,
+          sourceOp: "inspect-json",
+          kind: "Pod",
+          namespace: "analytics",
+          name: "worker-02",
+          context: "prod-east",
+        },
+        "staging-west",
+        true,
+        podKey,
+      ),
+    ).toBeNull();
+
+    // 4. Non-NotFound action errors (e.g. distroless shell warning) survive same-pod watch refreshes,
+    //    but clear when switching to another resource
+    const shellErr = resolveBannerOnDetailMessage(
+      null,
+      {
+        banner: "Container 'app' in pod 'worker-02' does not have a shell (/bin/sh).",
+        error: true,
+        sourceOp: "exec-shell",
+        kind: "Pod",
+        namespace: "analytics",
+        name: "worker-02",
+        context: "prod-east",
+      },
+      "prod-east",
+      true,
+      podKey,
+    );
+    expect(resolveBannerOnResourceLoaded(shellErr, "Pod", "analytics", "worker-02")).toEqual(shellErr);
+    expect(resolveBannerOnResourceLoaded(shellErr, "Pod", "analytics", "worker-03")).toBeNull();
+
+    // 5. Cluster snapshot errors clear automatically once a healthy snapshot arrives
+    const snapErr = resolveBannerOnState(null, "Unable to connect to the server: i/o timeout");
+    expect(snapErr?.source).toBe("snapshot");
+    expect(resolveBannerOnState(snapErr, null)).toBeNull();
+  });
+
+  it("resets Pod metrics history when a recreated Pod gets a new metadata.uid and drops stale samples", () => {
+    const scope = resourceMetricsScope("prod-east", "Pod", "analytics", "worker-02");
+    let state = pushResourceMetricsSample(
+      { byScope: {}, order: [] },
+      scope,
+      { timestamp_ms: 1_000, cpu_cores: 0.25, mem_used_bytes: 3_900_000, pod_uid: "uid-old", source: "kubelet" },
+      "uid-old",
+    );
+    // Reconciling the same UID keeps existing samples intact
+    state = reconcileResourceMetricsUid(state, scope, "uid-old");
+    expect(state.byScope[scope]).toHaveLength(1);
+
+    // When the Pod is recreated with a new UID under the same name, old samples are cleared
+    state = reconcileResourceMetricsUid(state, scope, "uid-new");
+    expect(state.byScope[scope]).toBeUndefined();
+    expect(state.uidByScope?.[scope]).toBe("uid-new");
+
+    // Late in-flight kubelet sample from the old UID is rejected
+    state = pushResourceMetricsSample(
+      state,
+      scope,
+      { timestamp_ms: 2_000, cpu_cores: 0.5, mem_used_bytes: 4_000_000, pod_uid: "uid-old", source: "kubelet" },
+      "uid-new",
+    );
+    expect(state.byScope[scope]).toBeUndefined();
+
+    // Fresh sample for the new UID starts a clean series
+    state = pushResourceMetricsSample(
+      state,
+      scope,
+      { timestamp_ms: 3_000, cpu_cores: 0.01, mem_used_bytes: 512_000, pod_uid: "uid-new", source: "kubelet" },
+      "uid-new",
+    );
+    expect(state.byScope[scope]).toHaveLength(1);
+    expect(state.byScope[scope][0].mem_used_bytes).toBe(512_000);
   });
 });

@@ -11711,6 +11711,8 @@ pub struct ResourceMetricsSample {
     pub net_sample_time_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<PodVolumeUsage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -11869,6 +11871,8 @@ struct RawStatsPodRef {
     name: String,
     #[serde(default)]
     namespace: String,
+    #[serde(default)]
+    uid: String,
 }
 
 #[derive(Deserialize)]
@@ -12073,14 +12077,52 @@ pub fn parse_kubelet_pod_metrics_sample(
     name: &str,
     timestamp_ms: u64,
 ) -> Result<Option<ResourceMetricsSample>, String> {
+    parse_kubelet_pod_metrics_sample_with_uid(raw_bytes, namespace, name, None, timestamp_ms)
+}
+
+/// Parses kubelet `/stats/summary` for a single **Pod** (`namespace`/`name`), optionally pinning
+/// to `expected_uid` so a newly recreated pod does not pick up metrics from a terminating pod
+/// with the same name on the same node.
+pub fn parse_kubelet_pod_metrics_sample_with_uid(
+    raw_bytes: &[u8],
+    namespace: &str,
+    name: &str,
+    expected_uid: Option<&str>,
+    timestamp_ms: u64,
+) -> Result<Option<ResourceMetricsSample>, String> {
     let doc = decode_full_stats_summary(raw_bytes)?;
-    let Some(pod) = doc.pods.into_iter().find(|p| {
-        p.pod_ref
-            .as_ref()
-            .is_some_and(|r| r.name == name && (namespace.is_empty() || r.namespace == namespace))
-    }) else {
+    let want_uid = expected_uid.map(str::trim).filter(|s| !s.is_empty());
+    let mut matching: Vec<RawFullStatsPod> = doc
+        .pods
+        .into_iter()
+        .filter(|p| {
+            p.pod_ref.as_ref().is_some_and(|r| {
+                r.name == name && (namespace.is_empty() || r.namespace == namespace)
+            })
+        })
+        .collect();
+    let pod = if let Some(uid) = want_uid {
+        let exact_idx = matching
+            .iter()
+            .position(|p| p.pod_ref.as_ref().is_some_and(|r| r.uid == uid));
+        let fallback_idx = exact_idx.or_else(|| {
+            matching
+                .iter()
+                .position(|p| p.pod_ref.as_ref().is_some_and(|r| r.uid.is_empty()))
+        });
+        fallback_idx.map(|idx| matching.swap_remove(idx))
+    } else {
+        matching.into_iter().next()
+    };
+    let Some(pod) = pod else {
         return Ok(None);
     };
+    let pod_uid = pod
+        .pod_ref
+        .as_ref()
+        .map(|r| r.uid.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     let mut cpu_sample_time_ms = pod
         .cpu
@@ -12183,6 +12225,7 @@ pub fn parse_kubelet_pod_metrics_sample(
         net_rx_bytes,
         net_tx_bytes,
         net_sample_time_ms,
+        pod_uid,
         volumes,
         source: "kubelet".into(),
         ..Default::default()
@@ -12554,6 +12597,7 @@ pub fn fetch_resource_metrics_sample(
     namespace: &str,
     name: &str,
     node_name: &str,
+    pod_uid: &str,
     selector: &str,
     pod_names: &[String],
     include_disk_io: bool,
@@ -12674,9 +12718,14 @@ pub fn fetch_resource_metrics_sample(
                 let summary_uri = format!("/api/v1/nodes/{enc_node}/proxy/stats/summary");
                 match proxy_fetch_raw_bytes(watches, p, &summary_uri, "application/json", 3_000) {
                     ProxyRawFetch::Ok(bytes) => {
-                        if let Ok(Some(mut s)) =
-                            parse_kubelet_pod_metrics_sample(&bytes, namespace, name, ts_ms)
-                        {
+                        let expected_uid = (!pod_uid.trim().is_empty()).then_some(pod_uid.trim());
+                        if let Ok(Some(mut s)) = parse_kubelet_pod_metrics_sample_with_uid(
+                            &bytes,
+                            namespace,
+                            name,
+                            expected_uid,
+                            ts_ms,
+                        ) {
                             if include_disk_io && watches.api_proxy.is_some() {
                                 let cad_uri =
                                     format!("/api/v1/nodes/{enc_node}/proxy/metrics/cadvisor");

@@ -39,6 +39,7 @@ export interface DerivedResourcePoint {
 export interface ResourceHistoryState {
   byScope: Record<string, ResourceMetricsSample[]>;
   order: string[];
+  uidByScope?: Record<string, string>;
 }
 
 export function resourceMetricsScope(
@@ -50,12 +51,67 @@ export function resourceMetricsScope(
   return `${context}\0${kind}\0${namespace}\0${name}`;
 }
 
+/**
+ * Reconciles the observed Kubernetes `metadata.uid` for a metrics scope.
+ * When a resource (e.g. a StatefulSet Pod) is deleted and recreated with the same name,
+ * its UID changes and any buffered samples from the previous incarnation are cleared.
+ */
+export function reconcileResourceMetricsUid(
+  state: ResourceHistoryState,
+  scope: string,
+  uid: string,
+): ResourceHistoryState {
+  const cleanUid = uid.trim();
+  if (!scope || !cleanUid) return state;
+  const prevUid = state.uidByScope?.[scope];
+  if (prevUid === cleanUid) return state;
+  const nextUidByScope = { ...(state.uidByScope ?? {}), [scope]: cleanUid };
+  if (prevUid && prevUid !== cleanUid) {
+    const nextByScope = { ...state.byScope };
+    delete nextByScope[scope];
+    return {
+      byScope: nextByScope,
+      order: state.order.filter((k) => k !== scope),
+      uidByScope: nextUidByScope,
+    };
+  }
+  const existing = state.byScope[scope];
+  if (existing && existing.some((s) => Boolean(s.pod_uid) && s.pod_uid !== cleanUid)) {
+    const filtered = existing.filter((s) => !s.pod_uid || s.pod_uid === cleanUid);
+    const nextByScope = { ...state.byScope };
+    if (filtered.length > 0) {
+      nextByScope[scope] = filtered;
+      return { byScope: nextByScope, order: state.order, uidByScope: nextUidByScope };
+    }
+    delete nextByScope[scope];
+    return {
+      byScope: nextByScope,
+      order: state.order.filter((k) => k !== scope),
+      uidByScope: nextUidByScope,
+    };
+  }
+  return {
+    byScope: state.byScope,
+    order: state.order,
+    uidByScope: nextUidByScope,
+  };
+}
+
 export function pushResourceMetricsSample(
   state: ResourceHistoryState,
   scope: string,
   sample: ResourceMetricsSample,
+  expectedUid?: string,
 ): ResourceHistoryState {
-  const existing = state.byScope[scope] ?? [];
+  const wantUid = expectedUid?.trim() || "";
+  const sampleUid = sample.pod_uid?.trim() || "";
+  if (wantUid && sampleUid && sampleUid !== wantUid) {
+    return state;
+  }
+  const prevUid = state.uidByScope?.[scope] || "";
+  const activeUid = wantUid || sampleUid || prevUid;
+  const uidChanged = Boolean(prevUid && activeUid && prevUid !== activeUid);
+  const existing = uidChanged ? [] : (state.byScope[scope] ?? []);
   const last = existing.length > 0 ? existing[existing.length - 1] : null;
   if (last && sample.timestamp_ms <= last.timestamp_ms) {
     return state;
@@ -69,13 +125,18 @@ export function pushResourceMetricsSample(
     ...state.byScope,
     [scope]: nextSamples,
   };
+  const nextUidByScope: Record<string, string> = { ...(state.uidByScope ?? {}) };
+  if (activeUid) {
+    nextUidByScope[scope] = activeUid;
+  }
   while (nextOrder.length > MAX_TRACKED_METRICS_SCOPES) {
     const evicted = nextOrder.shift();
     if (evicted && evicted !== scope) {
       delete nextByScope[evicted];
+      delete nextUidByScope[evicted];
     }
   }
-  return { byScope: nextByScope, order: nextOrder };
+  return { byScope: nextByScope, order: nextOrder, uidByScope: nextUidByScope };
 }
 
 export function clearResourceMetricsScope(
@@ -88,6 +149,7 @@ export function clearResourceMetricsScope(
   return {
     byScope: nextByScope,
     order: state.order.filter((k) => k !== scope),
+    uidByScope: state.uidByScope,
   };
 }
 

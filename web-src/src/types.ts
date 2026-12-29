@@ -62,6 +62,7 @@ export interface ResourceMetricsSample {
   net_tx_bytes?: number | null;
   net_sample_time_ms?: number | null;
   pod_count?: number | null;
+  pod_uid?: string | null;
   volumes?: PodVolumeUsage[];
   disk_volumes?: NodeDiskVolume[];
   source: "kubelet" | "metrics-api" | "unavailable" | string;

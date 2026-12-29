@@ -9,6 +9,7 @@ import {
   extractResourceLimits,
   extractWorkloadLabelSelector,
   pushResourceMetricsSample,
+  reconcileResourceMetricsUid,
   resourceMetricsScope,
   type DiskCardMode,
   type IoChartMode,
@@ -1187,6 +1188,141 @@ export function applyWatchDeltaToSnapshot(
   };
 }
 
+export interface BannerState {
+  text: string;
+  isError: boolean;
+  sticky?: boolean;
+  source?: "snapshot" | "resource" | "editor-tab" | "action";
+  sourceOp?: string;
+  resourceKey?: string;
+}
+
+const RESOURCE_LOAD_BANNER_OPS = new Set(["inspect-json", "inspect", "open-resource-yaml"]);
+
+export function isNotFoundBannerText(text: string): boolean {
+  return /\(notfound\)|\bnot\s+found\b/i.test(text);
+}
+
+export function bannerMatchesResource(
+  banner: BannerState,
+  kind: string,
+  namespace: string,
+  name: string,
+  requestedNamespace?: string,
+): boolean {
+  if (!banner.resourceKey || !kind || !name) return false;
+  if (banner.resourceKey === `${kind}:${namespace}/${name}`) return true;
+  if (requestedNamespace !== undefined && banner.resourceKey === `${kind}:${requestedNamespace}/${name}`) return true;
+  if (banner.resourceKey === `${kind}:/${name}`) return true;
+  return false;
+}
+
+export function resolveBannerOnState(
+  prev: BannerState | null,
+  snapshotError?: string | null,
+): BannerState | null {
+  if (snapshotError) {
+    return { text: snapshotError, isError: true, sticky: true, source: "snapshot" };
+  }
+  if (!prev) return null;
+  if (prev.source === "snapshot") return null;
+  return prev.isError && prev.sticky ? prev : null;
+}
+
+export function resolveBannerOnResourceLoaded(
+  prev: BannerState | null,
+  kind: string,
+  namespace: string,
+  name: string,
+  requestedNamespace?: string,
+): BannerState | null {
+  if (!prev) return null;
+  if (!prev.isError) return null;
+  if (prev.source !== "resource") return prev;
+  if (!bannerMatchesResource(prev, kind, namespace, name, requestedNamespace)) {
+    return null;
+  }
+  if (
+    (prev.sourceOp && RESOURCE_LOAD_BANNER_OPS.has(prev.sourceOp)) ||
+    isNotFoundBannerText(prev.text)
+  ) {
+    return null;
+  }
+  return prev;
+}
+
+export function resolveBannerOnDrawerOpen(prev: BannerState | null): BannerState | null {
+  if (!prev) return null;
+  if (!prev.isError || prev.source === "resource") return null;
+  return prev;
+}
+
+export function resolveBannerOnDrawerClose(prev: BannerState | null): BannerState | null {
+  if (!prev) return null;
+  if (
+    prev.source === "resource" &&
+    ((prev.sourceOp && RESOURCE_LOAD_BANNER_OPS.has(prev.sourceOp)) || isNotFoundBannerText(prev.text))
+  ) {
+    return null;
+  }
+  return prev;
+}
+
+export function resolveBannerOnDetailMessage(
+  prev: BannerState | null,
+  msg: {
+    banner?: string | null;
+    error?: boolean;
+    sourceOp?: string;
+    kind?: string;
+    namespace?: string;
+    name?: string;
+    context?: string;
+  },
+  activeContext: string,
+  drawerOpen: boolean,
+  selectedRowKey: string | null,
+): BannerState | null {
+  const msgCtx = typeof msg.context === "string" ? msg.context : "";
+  if (msgCtx && activeContext && msgCtx !== activeContext) {
+    return prev;
+  }
+  const sourceOp = typeof msg.sourceOp === "string" && msg.sourceOp ? msg.sourceOp : undefined;
+  const kind = typeof msg.kind === "string" ? msg.kind : "";
+  const ns = typeof msg.namespace === "string" ? msg.namespace : "";
+  const name = typeof msg.name === "string" ? msg.name : "";
+  const resKey = kind && name ? `${kind}:${ns}/${name}` : undefined;
+
+  if (msg.banner) {
+    const isErr = Boolean(msg.error);
+    if (isErr && sourceOp === "inspect-json" && resKey) {
+      const matchesSelected =
+        Boolean(selectedRowKey) &&
+        (selectedRowKey === resKey || selectedRowKey === `${kind}:/${name}`);
+      if (!drawerOpen || !matchesSelected) {
+        return prev;
+      }
+    }
+    return {
+      text: msg.banner,
+      isError: isErr,
+      sticky: isErr,
+      source: resKey ? "resource" : "action",
+      sourceOp,
+      resourceKey: resKey,
+    };
+  }
+
+  if (!msg.error && prev?.source === "resource" && kind && name) {
+    if (bannerMatchesResource(prev, kind, ns, name)) {
+      if (!sourceOp || prev.sourceOp === sourceOp || isNotFoundBannerText(prev.text)) {
+        return null;
+      }
+    }
+  }
+  return prev;
+}
+
 export function computePollDelayMs(durationMs: number, itemCount: number): number {
   if (durationMs >= 2000 || itemCount >= 1500) return 15000;
   if (durationMs >= 800 || itemCount >= 400) return 10000;
@@ -1793,7 +1929,7 @@ export function App() {
   const [sidebarWidth, setSidebarWidth] = useState<number>(210);
   const [clusterMenuOpen, setClusterMenuOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [banner, setBanner] = useState<{ text: string; isError: boolean; sticky?: boolean } | null>(null);
+  const [banner, setBanner] = useState<BannerState | null>(null);
   const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
   const [checkedRows, setCheckedRows] = useState<Record<string, boolean>>({});
   const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState<boolean>(false);
@@ -1825,6 +1961,13 @@ export function App() {
   }>({ topUnavailable: false, nodesProxyForbidden: false, loading: false });
   const snapshotContextRef = useRef<string>("");
   snapshotContextRef.current = snapshot.current_context;
+  const drawerOpenRef = useRef<boolean>(false);
+  drawerOpenRef.current = drawerOpen;
+  const drawerPodUidRef = useRef<string>("");
+  drawerPodUidRef.current =
+    drawerOpen && drawerJson?.kind === "Pod" && typeof drawerJson?.metadata?.uid === "string"
+      ? drawerJson.metadata.uid
+      : "";
   const selectedRowKeyRef = useRef<string | null>(null);
   selectedRowKeyRef.current = selectedRowKey;
   const nodeMetricsInFlightRef = useRef<number>(0);
@@ -2022,6 +2165,7 @@ export function App() {
   useEffect(() => {
     if (!drawerOpen) {
       setDrawerWatching(false);
+      setBanner((prev) => resolveBannerOnDrawerClose(prev));
       sendToBackend({ op: "stop-drawer-watch" });
     }
   }, [drawerOpen]);
@@ -2165,11 +2309,20 @@ export function App() {
           return;
         }
         if (m.op === "log-error" || m.op === "content-tab-error") {
-          setBanner({ text: String(m.error || "Editor tab error"), isError: true, sticky: true });
+          setBanner({ text: String(m.error || "Editor tab error"), isError: true, sticky: true, source: "editor-tab" });
           return;
         }
         if (m.op === "resource-yaml-ready") {
-          setBanner((prev) => (prev?.isError && prev?.sticky ? prev : null));
+          const yKind = typeof m.kind === "string" ? m.kind : "";
+          const yNs = typeof m.namespace === "string" ? m.namespace : "";
+          const yName = typeof m.name === "string" ? m.name : "";
+          setBanner((prev) =>
+            yKind && yName
+              ? resolveBannerOnResourceLoaded(prev, yKind, yNs, yName)
+              : prev?.isError && prev?.sticky
+                ? prev
+                : null,
+          );
           sendToBackend({
             op: "open-content-tab",
             key: m.key,
@@ -2202,7 +2355,8 @@ export function App() {
           }
           if (sample && sKind && sName) {
             const scope = resourceMetricsScope(msgCtx || snapshotContextRef.current, sKind, sNs, sName);
-            setResourceMetricsHistory((prev) => pushResourceMetricsSample(prev, scope, sample));
+            const expectedUid = isCurrentDrawer && sKind === "Pod" ? drawerPodUidRef.current : undefined;
+            setResourceMetricsHistory((prev) => pushResourceMetricsSample(prev, scope, sample, expectedUid));
             if (isCurrentDrawer && sKind === "Node" && Array.isArray(sample.disk_volumes) && sample.disk_volumes.length > 0) {
               setDrawerNodeDiskVolumes(sample.disk_volumes);
               setDrawerNodeDiskReason("");
@@ -2255,20 +2409,47 @@ export function App() {
         }
         if (m.op === "watch-delta") {
           watchInFlightSinceRef.current = 0;
+          const msgCtx = typeof m.context === "string" ? m.context : "";
+          if (msgCtx && snapshotContextRef.current && msgCtx !== snapshotContextRef.current) {
+            setWatchTrigger((n) => (n + 1) % 1_000_000);
+            return;
+          }
           setCategoryWatching(Boolean(m.categoryWatching));
           setDrawerWatching(Boolean(m.drawerWatching));
           setSnapshot((prev) => applyWatchDeltaToSnapshot(prev, m));
           if (m.drawerResource && typeof m.drawerResource.json === "string") {
-            try {
-              setDrawerJson(JSON.parse(m.drawerResource.json));
-            } catch {
-              // ignore malformed json
+            const dk = typeof m.drawerResource.kind === "string" ? m.drawerResource.kind : "";
+            const dns = typeof m.drawerResource.namespace === "string" ? m.drawerResource.namespace : "";
+            const dname = typeof m.drawerResource.name === "string" ? m.drawerResource.name : "";
+            const curKey = selectedRowKeyRef.current;
+            const matchesDrawer =
+              !dk || !dname || !curKey || curKey === `${dk}:${dns}/${dname}` || curKey === `${dk}:/${dname}`;
+            if (matchesDrawer) {
+              try {
+                const parsedDrawer = JSON.parse(m.drawerResource.json);
+                setDrawerJson(parsedDrawer);
+                const nextUid = typeof parsedDrawer?.metadata?.uid === "string" ? parsedDrawer.metadata.uid : "";
+                if (dk === "Pod") {
+                  drawerPodUidRef.current = nextUid;
+                }
+                if (dk && dname) {
+                  if (nextUid) {
+                    const scope = resourceMetricsScope(msgCtx || snapshotContextRef.current, dk, dns, dname);
+                    setResourceMetricsHistory((prev) => reconcileResourceMetricsUid(prev, scope, nextUid));
+                  }
+                  setBanner((prev) => resolveBannerOnResourceLoaded(prev, dk, dns, dname));
+                }
+              } catch {
+                // ignore malformed json
+              }
             }
           }
           if (m.drawerDeleted) {
             const delKey = `${m.drawerDeleted.kind}:${m.drawerDeleted.namespace || ""}/${m.drawerDeleted.name}`;
             setSelectedRowKey((cur) => {
               if (cur === delKey) {
+                drawerOpenRef.current = false;
+                selectedRowKeyRef.current = null;
                 setDrawerOpen(false);
                 return null;
               }
@@ -2349,11 +2530,7 @@ export function App() {
             }
             return { ...next };
           });
-          if (m.snapshot?.error) {
-            setBanner({ text: m.snapshot.error, isError: true, sticky: true });
-          } else {
-            setBanner((prev) => (prev?.isError && prev?.sticky ? prev : null));
-          }
+          setBanner((prev) => resolveBannerOnState(prev, m.snapshot?.error));
           if (m.needsBackgroundSync) {
             const curCtx = m.snapshot?.current_context || "";
             sendToBackend({ op: "sync-cluster", context: curCtx });
@@ -2383,6 +2560,10 @@ export function App() {
           }
           setTableScrollTop(0);
         } else if (m.op === "resource-json") {
+          const msgCtx = typeof m.context === "string" ? m.context : "";
+          if (msgCtx && snapshotContextRef.current && msgCtx !== snapshotContextRef.current) {
+            return;
+          }
           const msgKind = typeof m.kind === "string" ? m.kind : "";
           const msgNs = typeof m.namespace === "string" ? m.namespace : "";
           const reqNs = typeof m.requestedNamespace === "string" ? m.requestedNamespace : msgNs;
@@ -2403,6 +2584,17 @@ export function App() {
           }
           setDrawerJson(parsedJson);
           const resolvedNs = msgNs || String(parsedJson?.metadata?.namespace || "");
+          const nextUid = typeof parsedJson?.metadata?.uid === "string" ? parsedJson.metadata.uid : "";
+          if (msgKind === "Pod") {
+            drawerPodUidRef.current = nextUid;
+          }
+          if (msgKind && msgName) {
+            if (nextUid) {
+              const scope = resourceMetricsScope(msgCtx || snapshotContextRef.current, msgKind, resolvedNs, msgName);
+              setResourceMetricsHistory((prev) => reconcileResourceMetricsUid(prev, scope, nextUid));
+            }
+            setBanner((prev) => resolveBannerOnResourceLoaded(prev, msgKind, resolvedNs, msgName, reqNs));
+          }
           if (resolvedNs && !exactMatch && (resolvedNsMatch || emptyNsMatch)) {
             const nextKey = `${msgKind}:${resolvedNs}/${msgName}`;
             selectedRowKeyRef.current = nextKey;
@@ -2441,6 +2633,10 @@ export function App() {
             });
           }
         } else if (m.op === "resource-extras") {
+          const msgCtx = typeof m.context === "string" ? m.context : "";
+          if (msgCtx && snapshotContextRef.current && msgCtx !== snapshotContextRef.current) {
+            return;
+          }
           const eKind = typeof m.kind === "string" ? m.kind : "";
           const eNs = typeof m.namespace === "string" ? m.namespace : "";
           const eName = typeof m.name === "string" ? m.name : "";
@@ -2458,10 +2654,15 @@ export function App() {
           const text = m.text || "";
           setDrawerRawText(text);
           setYamlDraft(text);
-          if (m.banner) {
-            const isErr = Boolean(m.error);
-            setBanner({ text: m.banner, isError: isErr, sticky: isErr });
-          }
+          setBanner((prev) =>
+            resolveBannerOnDetailMessage(
+              prev,
+              m,
+              snapshotContextRef.current,
+              drawerOpenRef.current,
+              selectedRowKeyRef.current,
+            ),
+          );
         }
       } catch {
         // ignore malformed message
@@ -2630,6 +2831,7 @@ export function App() {
     nodeTopRequestedAtRef.current = { context: "", at: 0 };
     setNodeMetricsMeta({ topUnavailable: false, nodesProxyForbidden: false, loading: false });
     setActiveKind(nextKind);
+    snapshotContextRef.current = chosen;
     setSnapshot((prev) => ({
       ...prev,
       current_context: chosen,
@@ -2673,6 +2875,8 @@ export function App() {
           : (snapshot.resources || []).some((r) => r.kind === nextKind);
       if (!hasAny && nextKind !== "Workspace" && nextKind !== "ClusterOverview" && nextKind !== "WorkloadsOverview") {
         setBanner({ text: `Loading ${nextKind}…`, isError: false });
+      } else {
+        setBanner((prev) => (prev?.source === "resource" ? null : prev));
       }
       setPageLoading(true);
       loadedLazyRef.current[nextKind] = true;
@@ -3138,6 +3342,10 @@ export function App() {
     selectedResource?.kind === "Pod"
       ? String(drawerJson?.spec?.nodeName || selectedResource.node_name || "")
       : "";
+  const drawerPodUid =
+    selectedResource?.kind === "Pod" && typeof drawerJson?.metadata?.uid === "string"
+      ? drawerJson.metadata.uid
+      : "";
   const drawerWorkloadSelector = useMemo(() => {
     if (!selectedResource || selectedResource.kind === "Pod" || selectedResource.kind === "Node") return "";
     return extractWorkloadLabelSelector(drawerJson);
@@ -3213,6 +3421,7 @@ export function App() {
         namespace: ns,
         name,
         nodeName: drawerPodNodeName,
+        podUid: drawerPodUid,
         selector: drawerWorkloadSelector,
         podNames,
         includeDiskIo,
@@ -3237,6 +3446,7 @@ export function App() {
     selectedResource?.namespace,
     selectedResource?.name,
     drawerPodNodeName,
+    drawerPodUid,
     drawerWorkloadSelector,
     drawerWorkloadPodNamesKey,
     metricsDiskMode,
@@ -4167,8 +4377,8 @@ export function App() {
     });
   }
 
-  function openResourceYamlInEditorTab(res: ClusterResource) {
-    const ctx = snapshot.current_context;
+  function openResourceYamlInEditorTab(res: ClusterResource, contextOverride?: string) {
+    const ctx = contextOverride || snapshotContextRef.current || snapshot.current_context;
     const ns = res.namespace || "";
     const displayKind = res.kind.startsWith("CR:") ? res.controlled_by_kind || res.kind.slice(3) : res.kind;
     const title = `${displayKind}: ${res.name}.yaml`;
@@ -4212,9 +4422,11 @@ export function App() {
   function openResourceDrawer(
     res: ClusterResource,
     mode: "overview" | "yaml" | "logs" | "describe" | "shell" = "overview",
+    contextOverride?: string,
   ) {
+    const effectiveContext = contextOverride || snapshotContextRef.current || snapshot.current_context;
     if (mode === "yaml") {
-      openResourceYamlInEditorTab(res);
+      openResourceYamlInEditorTab(res, effectiveContext);
       return;
     }
     if (mode === "logs") {
@@ -4232,16 +4444,19 @@ export function App() {
       return;
     }
     const key = `${res.kind}:${res.namespace}/${res.name}`;
+    drawerOpenRef.current = true;
     selectedRowKeyRef.current = key;
     setSelectedRowKey(key);
     setSelectedResourceFallback(res);
     setDrawerOpen(true);
     setDrawerMode(mode);
+    setBanner((prev) => resolveBannerOnDrawerOpen(prev));
     setLogContainerMenuOpen(false);
     setShellContainerMenuOpen(false);
     const firstContainer = (res.containers && res.containers[0]) || "";
     setLogContainer(firstContainer);
     if (mode === "overview") {
+      drawerPodUidRef.current = "";
       setDrawerJson(null);
       setDrawerExtraPods([]);
       setDrawerExtraResources([]);
@@ -4251,6 +4466,7 @@ export function App() {
       setDrawerNodeDiskReason(res.kind === "Node" ? res.disk_reason || "" : "");
       sendToBackend({
         op: "inspect-json",
+        context: effectiveContext,
         kind: res.kind,
         namespace: res.namespace,
         name: res.name,
@@ -4260,6 +4476,7 @@ export function App() {
       setDrawerRawText("Running kubectl describe…");
       sendToBackend({
         op: "inspect",
+        context: effectiveContext,
         kind: res.kind,
         namespace: res.namespace,
         name: res.name,
@@ -4393,6 +4610,7 @@ export function App() {
       }
       activeKindRef.current = nextKind;
       setActiveKind(nextKind);
+      snapshotContextRef.current = targetContext;
       setSnapshot((prev) => ({
         ...prev,
         current_context: targetContext,
@@ -4464,7 +4682,7 @@ export function App() {
         qos: "",
         labels: [],
       };
-      openResourceDrawer(target, rMode);
+      openResourceDrawer(target, rMode, targetContext || undefined);
     }
     void targetKind;
   }
@@ -6277,6 +6495,7 @@ export function App() {
                   removeDeletedFromRemoteSearch(new Set([removedKey]));
                   sendToBackend({
                     op: "delete",
+                    context: snapshot.current_context,
                     kind: target.kind,
                     namespace: target.namespace,
                     name: target.name,
@@ -6315,6 +6534,7 @@ export function App() {
                   removeDeletedFromRemoteSearch(new Set([removedKey]));
                   sendToBackend({
                     op: "delete",
+                    context: snapshot.current_context,
                     kind: target.kind,
                     namespace: target.namespace,
                     name: target.name,
@@ -6743,6 +6963,7 @@ export function App() {
                     removeDeletedFromRemoteSearch(new Set([removedKey]));
                     sendToBackend({
                       op: "delete",
+                      context: snapshot.current_context,
                       kind: selectedResource.kind,
                       namespace: selectedResource.namespace,
                       name: selectedResource.name,
@@ -6773,6 +6994,7 @@ export function App() {
                       removeDeletedFromRemoteSearch(new Set([removedKey]));
                       sendToBackend({
                         op: "delete",
+                        context: snapshot.current_context,
                         kind: selectedResource.kind,
                         namespace: selectedResource.namespace,
                         name: selectedResource.name,
