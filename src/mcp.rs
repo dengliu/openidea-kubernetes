@@ -1260,4 +1260,107 @@ spec:
                 .is_err()
         );
     }
+
+    #[test]
+    fn mutate_resource_delete_and_mutations_reject_flag_injection_before_launching_process() {
+        use std::sync::{Arc, Mutex};
+
+        type RecordedCall = (String, Vec<String>);
+        let seen: Arc<Mutex<Vec<RecordedCall>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_kubectl = seen.clone();
+        let seen_helm = seen.clone();
+
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "editor.write",
+            "events",
+            "storage",
+            "clipboard",
+            "net:127.0.0.1",
+            "process:kubectl",
+            "process:helm",
+        ]);
+        host.on_process("kubectl", move |args, _stdin| {
+            seen_kubectl
+                .lock()
+                .unwrap()
+                .push(("kubectl".into(), args.iter().map(|s| s.to_string()).collect()));
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "pod \"web-api-0\" deleted\n".into(),
+                stderr: String::new(),
+            })
+        });
+        host.on_process("helm", move |args, _stdin| {
+            seen_helm
+                .lock()
+                .unwrap()
+                .push(("helm".into(), args.iter().map(|s| s.to_string()).collect()));
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "release \"demo\" uninstalled\n".into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = KubernetesPlugin::default();
+        let ctx = host.invocation();
+
+        for bad in [
+            json!({ "action": "delete", "kind": "Pod", "namespace": "fixture", "name": "--all" }),
+            json!({ "action": "delete", "kind": "Pod", "namespace": "fixture", "name": "-lapp=web" }),
+            json!({ "action": "delete", "kind": "--all-namespaces", "namespace": "fixture", "name": "web-api-0" }),
+            json!({ "action": "delete", "kind": "CR:--all", "namespace": "fixture", "name": "web-api-0" }),
+            json!({ "action": "delete", "kind": "Pod", "namespace": "--all-namespaces", "name": "web-api-0" }),
+            json!({ "action": "delete", "kind": "HelmRelease", "namespace": "fixture", "name": "--no-hooks" }),
+            json!({ "action": "delete", "kind": "HelmRelease", "namespace": "--all", "name": "demo" }),
+            json!({ "action": "scale", "kind": "Deployment", "namespace": "fixture", "name": "--all", "replicas": 0 }),
+            json!({ "action": "rollout-restart", "kind": "Deployment", "namespace": "fixture", "name": "--all" }),
+            json!({ "action": "cordon", "name": "--selector=role=worker" }),
+            json!({ "action": "trigger-cronjob", "namespace": "fixture", "name": "--dry-run=none" }),
+            json!({ "action": "suspend-cronjob", "namespace": "fixture", "name": "--all" }),
+        ] {
+            let err = plugin
+                .call("mutate_resource", &bad.to_string(), &ctx)
+                .expect_err(&format!("expected rejection for {bad}"));
+            assert!(
+                matches!(err, Error::Invalid(_)),
+                "expected Error::Invalid for {bad}, got {err:?}"
+            );
+        }
+
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "flag-like inputs must record zero process invocations, got: {:?}",
+            seen.lock().unwrap()
+        );
+
+        // Legitimate delete still succeeds and terminates kubectl options with `--` before positional args.
+        let ok_raw = plugin
+            .call(
+                "mutate_resource",
+                &json!({
+                    "action": "delete",
+                    "kind": "Pod",
+                    "namespace": "fixture",
+                    "name": "web-api-0",
+                    "force": true
+                })
+                .to_string(),
+                &ctx,
+            )
+            .unwrap();
+        assert!(ok_raw.contains("deleted"));
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "kubectl");
+        let dash_idx = calls[0]
+            .1
+            .iter()
+            .position(|a| a == "--")
+            .expect("expected `--` option terminator before positional delete arguments");
+        assert_eq!(calls[0].1[dash_idx + 1], "pod");
+        assert_eq!(calls[0].1[dash_idx + 2], "web-api-0");
+    }
 }

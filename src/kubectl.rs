@@ -7028,11 +7028,31 @@ pub fn scale_workload(
     name: &str,
     replicas: u32,
 ) -> Result<String, Error> {
+    let target_type = kind
+        .strip_prefix("CR:")
+        .unwrap_or(kind)
+        .to_ascii_lowercase();
+    if !is_valid_k8s_resource_type(&target_type) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes resource type: {kind}"
+        )));
+    }
+    if !is_valid_k8s_resource_name(name) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes resource name: {name}"
+        )));
+    }
+    if !namespace.is_empty() && !is_valid_k8s_namespace(namespace) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes namespace: {namespace}"
+        )));
+    }
     let mut args = cfg.target_args(Some(namespace));
     args.extend([
         "scale".into(),
-        format!("{}/{name}", kind.to_ascii_lowercase()),
         format!("--replicas={replicas}"),
+        "--".into(),
+        format!("{target_type}/{name}"),
     ]);
     let out = run_kubectl(project, &args, None)?;
     if out.status != Some(0) {
@@ -7052,11 +7072,31 @@ pub fn rollout_restart(
     namespace: &str,
     name: &str,
 ) -> Result<String, Error> {
+    let target_type = kind
+        .strip_prefix("CR:")
+        .unwrap_or(kind)
+        .to_ascii_lowercase();
+    if !is_valid_k8s_resource_type(&target_type) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes resource type: {kind}"
+        )));
+    }
+    if !is_valid_k8s_resource_name(name) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes resource name: {name}"
+        )));
+    }
+    if !namespace.is_empty() && !is_valid_k8s_namespace(namespace) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes namespace: {namespace}"
+        )));
+    }
     let mut args = cfg.target_args(Some(namespace));
     args.extend([
         "rollout".into(),
         "restart".into(),
-        format!("{}/{name}", kind.to_ascii_lowercase()),
+        "--".into(),
+        format!("{target_type}/{name}"),
     ]);
     let out = run_kubectl(project, &args, None)?;
     if out.status != Some(0) {
@@ -7089,6 +7129,12 @@ pub fn delete_cluster_resource_opts(
     force: bool,
 ) -> Result<String, Error> {
     if kind == "HelmRelease" {
+        if !is_valid_k8s_resource_name(name) {
+            return Err(Error::Invalid(format!("invalid Helm release name: {name}")));
+        }
+        if !namespace.is_empty() && !is_valid_k8s_namespace(namespace) {
+            return Err(Error::Invalid(format!("invalid namespace: {namespace}")));
+        }
         let mut args = Vec::new();
         if !cfg.kubeconfig.trim().is_empty() {
             args.push(format!("--kubeconfig={}", cfg.kubeconfig.trim()));
@@ -7100,7 +7146,7 @@ pub fn delete_cluster_resource_opts(
             args.push("-n".into());
             args.push(namespace.trim().to_owned());
         }
-        args.extend(["uninstall".into(), name.to_owned()]);
+        args.extend(["uninstall".into(), "--".into(), name.to_owned()]);
         let out = project.run_process("helm", &args, None)?;
         if out.status != Some(0) {
             return Err(Error::Failed(first_line_or(
@@ -7114,6 +7160,21 @@ pub fn delete_cluster_resource_opts(
         .strip_prefix("CR:")
         .unwrap_or(kind)
         .to_ascii_lowercase();
+    if !is_valid_k8s_resource_type(&target_type) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes resource type: {kind}"
+        )));
+    }
+    if !is_valid_k8s_resource_name(name) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes resource name: {name}"
+        )));
+    }
+    if !namespace.is_empty() && !is_valid_k8s_namespace(namespace) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes namespace: {namespace}"
+        )));
+    }
     let (_, cluster_scoped, _) = if kind.starts_with("CR:") {
         ("cr", namespace.is_empty(), false)
     } else {
@@ -7124,15 +7185,11 @@ pub fn delete_cluster_resource_opts(
     } else {
         cfg.target_args(Some(namespace))
     };
-    args.extend([
-        "delete".into(),
-        target_type,
-        name.to_owned(),
-        "--wait=false".into(),
-    ]);
+    args.extend(["delete".into(), "--wait=false".into()]);
     if force {
         args.extend(["--force".into(), "--grace-period=0".into()]);
     }
+    args.extend(["--".into(), target_type, name.to_owned()]);
     let out = run_kubectl(project, &args, None)?;
     if out.status != Some(0) {
         return Err(Error::Failed(first_line_or(
@@ -7150,13 +7207,23 @@ pub fn trigger_cronjob(
     namespace: &str,
     name: &str,
 ) -> Result<String, Error> {
+    if !is_valid_k8s_resource_name(name) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes resource name: {name}"
+        )));
+    }
+    if !namespace.is_empty() && !is_valid_k8s_namespace(namespace) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes namespace: {namespace}"
+        )));
+    }
     let mut args = cfg.target_args(Some(namespace));
     let job_name = format!("{name}-manual");
     let _ = run_kubectl(
         project,
         &[
             cfg.target_args(Some(namespace)),
-            vec!["delete".into(), "job".into(), job_name.clone()],
+            vec!["delete".into(), "--".into(), "job".into(), job_name.clone()],
         ]
         .concat(),
         None,
@@ -7165,6 +7232,7 @@ pub fn trigger_cronjob(
         "create".into(),
         "job".into(),
         format!("--from=cronjob/{name}"),
+        "--".into(),
         job_name,
     ]);
     let out = run_kubectl(project, &args, None)?;
@@ -7188,14 +7256,25 @@ pub fn suspend_cronjob(
     name: &str,
     suspend: bool,
 ) -> Result<String, Error> {
+    if !is_valid_k8s_resource_name(name) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes resource name: {name}"
+        )));
+    }
+    if !namespace.is_empty() && !is_valid_k8s_namespace(namespace) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes namespace: {namespace}"
+        )));
+    }
     let mut args = cfg.target_args(Some(namespace));
     let patch = format!("{{\"spec\":{{\"suspend\":{suspend}}}}}");
     args.extend([
         "patch".into(),
-        "cronjob".into(),
-        name.to_owned(),
         "-p".into(),
         patch,
+        "--".into(),
+        "cronjob".into(),
+        name.to_owned(),
     ]);
     let out = run_kubectl(project, &args, None)?;
     if out.status != Some(0) {
@@ -7220,9 +7299,14 @@ pub fn cordon_node(
     name: &str,
     uncordon: bool,
 ) -> Result<String, Error> {
+    if !is_valid_k8s_resource_name(name) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes node name: {name}"
+        )));
+    }
     let mut args = cfg.base_args(false);
     let op = if uncordon { "uncordon" } else { "cordon" };
-    args.extend([op.into(), name.to_owned()]);
+    args.extend([op.into(), "--".into(), name.to_owned()]);
     let out = run_kubectl(project, &args, None)?;
     if out.status != Some(0) {
         return Err(Error::Failed(first_line_or(
@@ -7235,14 +7319,20 @@ pub fn cordon_node(
 
 /// Drains a cluster Node (`kubectl drain <node> --ignore-daemonsets --delete-emptydir-data --force`).
 pub fn drain_node(project: &Project, cfg: &KubeConfigState, name: &str) -> Result<String, Error> {
+    if !is_valid_k8s_resource_name(name) {
+        return Err(Error::Invalid(format!(
+            "invalid Kubernetes node name: {name}"
+        )));
+    }
     let mut args = cfg.base_args(false);
     args.extend([
         "drain".into(),
-        name.to_owned(),
         "--ignore-daemonsets".into(),
         "--delete-emptydir-data".into(),
         "--force".into(),
         "--timeout=45s".into(),
+        "--".into(),
+        name.to_owned(),
     ]);
     let out = run_kubectl(project, &args, None)?;
     if out.status != Some(0) {
