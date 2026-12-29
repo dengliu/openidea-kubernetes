@@ -1,12 +1,12 @@
 id = "dengliu.kubernetes"
 name = "Kubernetes"
-version = "0.4.4"
+version = "0.4.5"
 icon = "icons/kubernetes-logo.svg"
 description = "Manage Kubernetes clusters, Helm releases and Kustomize overlays: cluster explorer with live Pod logs, shell and port-forward, YAML completion, cross-resource navigation, gutter markers, manifest inspections, and MCP tools."
 authors = ["Deng Liu"]
 homepage = "https://github.com/dengliu/openidea-kubernetes"
 license = "Apache-2.0"
-change-notes = "0.4.4 — validate ownerReferences and resource identifiers (kind, apiVersion, target type, name, namespace) and pass `--` option termination before positional kubectl arguments in parent-resource resolution and resource inspection; includes all 0.4.3 Pod Parent Resource section, owner chain, and page navigation changes."
+change-notes = "0.4.5 — auto-clear stale NotFound/inspect/snapshot error banners when recreated resources load or contexts/categories change, guard drawer responses against stale cross-context races, reconcile rapid delete+recreate watch frames, and reset Pod Resource Usage metrics history when a recreated Pod gets a new metadata.uid."
 categories = ["tools", "frameworks"]
 engines.openidea = "^1.8"
 wasm = "dist/plugin.wasm"
