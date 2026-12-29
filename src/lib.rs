@@ -466,12 +466,37 @@ impl KubernetesPlugin {
     }
 
     fn post_detail(text: impl Into<String>, banner: Option<String>, is_error: bool) {
-        let msg = json!({
+        Self::post_detail_meta(text, banner, is_error, None, None, None);
+    }
+
+    fn post_detail_meta(
+        text: impl Into<String>,
+        banner: Option<String>,
+        is_error: bool,
+        source_op: Option<&str>,
+        target: Option<(&str, &str, &str)>,
+        context: Option<&str>,
+    ) {
+        let mut msg = json!({
             "op": "detail",
             "text": text.into(),
             "banner": banner,
             "error": is_error,
         });
+        if let Some(op_name) = source_op.filter(|s| !s.is_empty()) {
+            msg["sourceOp"] = Value::String(op_name.to_owned());
+        }
+        if let Some((kind, ns, name)) = target
+            && !kind.is_empty()
+            && !name.is_empty()
+        {
+            msg["kind"] = Value::String(kind.to_owned());
+            msg["namespace"] = Value::String(ns.to_owned());
+            msg["name"] = Value::String(name.to_owned());
+        }
+        if let Some(ctx_name) = context.filter(|s| !s.is_empty()) {
+            msg["context"] = Value::String(ctx_name.to_owned());
+        }
         let _ = host::post_view_message(VIEW_ID, &msg.to_string());
     }
 
@@ -729,7 +754,22 @@ impl KubernetesPlugin {
                                 snap.namespaces.push(resource.name.clone());
                                 snap.namespaces.sort();
                             }
-                            upserts.push(*resource);
+                            deleted.retain(|d| {
+                                !(d.get("kind").and_then(Value::as_str) == Some(&resource.kind)
+                                    && d.get("namespace").and_then(Value::as_str)
+                                        == Some(&resource.namespace)
+                                    && d.get("name").and_then(Value::as_str)
+                                        == Some(&resource.name))
+                            });
+                            if let Some(existing_u) = upserts.iter_mut().find(|u| {
+                                u.kind == resource.kind
+                                    && u.namespace == resource.namespace
+                                    && u.name == resource.name
+                            }) {
+                                *existing_u = *resource;
+                            } else {
+                                upserts.push(*resource);
+                            }
                         }
                         ParsedWatchFrame::ResourceDeleted {
                             kind,
@@ -743,6 +783,9 @@ impl KubernetesPlugin {
                             if kind == "Namespace" {
                                 snap.namespaces.retain(|n| n != &name);
                             }
+                            upserts.retain(|u| {
+                                !(u.kind == kind && u.namespace == namespace && u.name == name)
+                            });
                             deleted.push(json!({
                                 "kind": kind,
                                 "namespace": namespace,
@@ -875,6 +918,7 @@ impl KubernetesPlugin {
                         }) {
                             upserts.push((*resource).clone());
                         }
+                        drawer_deleted = None;
                         drawer_json_update = Some((
                             resource.kind.clone(),
                             resource.namespace.clone(),
@@ -888,6 +932,7 @@ impl KubernetesPlugin {
                         name,
                         ..
                     } => {
+                        drawer_json_update = None;
                         drawer_deleted = Some((kind, namespace, name));
                     }
                     _ => {}
@@ -936,6 +981,7 @@ impl KubernetesPlugin {
         let drawer_watching = self.watches.drawer_stream.is_some();
         let mut msg = json!({
             "op": "watch-delta",
+            "context": cfg.context,
             "category": active_cat,
             "categoryWatching": cat_watching,
             "drawerWatching": drawer_watching,
@@ -1468,6 +1514,7 @@ impl KubernetesPlugin {
                     {
                         let msg = json!({
                             "op": "resource-json",
+                            "context": cfg.context,
                             "kind": "Pod",
                             "namespace": ins_ns,
                             "name": ins_name,
@@ -1581,6 +1628,7 @@ impl KubernetesPlugin {
                     return Ok(());
                 }
                 let node_name = v.get("nodeName").and_then(Value::as_str).unwrap_or("");
+                let pod_uid = v.get("podUid").and_then(Value::as_str).unwrap_or("");
                 let selector = v.get("selector").and_then(Value::as_str).unwrap_or("");
                 let pod_names: Vec<String> = v
                     .get("podNames")
@@ -1609,6 +1657,7 @@ impl KubernetesPlugin {
                     namespace,
                     name,
                     node_name,
+                    pod_uid,
                     selector,
                     &pod_names,
                     include_disk_io,
@@ -1836,20 +1885,53 @@ impl KubernetesPlugin {
             }
             "inspect" => {
                 let project = resolve_project(ctx)?;
-                let cfg = KubeConfigState::load();
+                let mut cfg = KubeConfigState::load();
+                self.ensure_catalog_loaded(&project, &mut cfg);
+                if let Some(req_ctx) = v
+                    .get("context")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    && !cfg.context.trim().is_empty()
+                    && req_ctx != cfg.context.trim()
+                {
+                    return Ok(());
+                }
                 let kind = v.get("kind").and_then(Value::as_str).unwrap_or("Pod");
                 let ns = v.get("namespace").and_then(Value::as_str).unwrap_or("");
                 let name = v.get("name").and_then(Value::as_str).unwrap_or("");
                 let as_yaml = v.get("yaml").and_then(Value::as_bool).unwrap_or(false);
                 match inspect_cluster_resource(&project, &cfg, kind, ns, name, as_yaml) {
-                    Ok(out) => Self::post_detail(out, None, false),
-                    Err(e) => Self::post_detail(e.to_string(), Some(e.to_string()), true),
+                    Ok(out) => Self::post_detail_meta(
+                        out,
+                        None,
+                        false,
+                        Some("inspect"),
+                        Some((kind, ns, name)),
+                        Some(&cfg.context),
+                    ),
+                    Err(e) => Self::post_detail_meta(
+                        e.to_string(),
+                        Some(e.to_string()),
+                        true,
+                        Some("inspect"),
+                        Some((kind, ns, name)),
+                        Some(&cfg.context),
+                    ),
                 }
             }
             "inspect-json" => {
                 let project = resolve_project(ctx)?;
                 let mut cfg = KubeConfigState::load();
                 self.ensure_catalog_loaded(&project, &mut cfg);
+                if let Some(req_ctx) = v
+                    .get("context")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    && !cfg.context.trim().is_empty()
+                    && req_ctx != cfg.context.trim()
+                {
+                    return Ok(());
+                }
                 let kind = v.get("kind").and_then(Value::as_str).unwrap_or("Pod");
                 let ns = v.get("namespace").and_then(Value::as_str).unwrap_or("");
                 let name = v.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1863,6 +1945,7 @@ impl KubernetesPlugin {
                         self.sync_drawer_watch(&project, &cfg, kind, eff_ns, name, rv);
                         let msg = json!({
                             "op": "resource-json",
+                            "context": cfg.context,
                             "kind": kind,
                             "namespace": eff_ns,
                             "requestedNamespace": ns,
@@ -1891,6 +1974,9 @@ impl KubernetesPlugin {
                             &out,
                             &known_crds,
                         );
+                        if let Some(obj) = extras.as_object_mut() {
+                            obj.insert("context".into(), json!(cfg.context));
+                        }
                         if kind == "Node" {
                             let cache_key = Self::node_metrics_cache_key(&cfg);
                             let cache = self.node_metrics_cache.entry(cache_key).or_default();
@@ -1933,7 +2019,14 @@ impl KubernetesPlugin {
                     }
                     Err(e) => {
                         self.watches.stop_drawer();
-                        Self::post_detail(e.to_string(), Some(e.to_string()), true);
+                        Self::post_detail_meta(
+                            e.to_string(),
+                            Some(e.to_string()),
+                            true,
+                            Some("inspect-json"),
+                            Some((kind, ns, name)),
+                            Some(&cfg.context),
+                        );
                     }
                 }
             }
@@ -1948,8 +2041,22 @@ impl KubernetesPlugin {
                 let container = v.get("container").and_then(Value::as_str);
                 let previous = v.get("previous").and_then(Value::as_bool).unwrap_or(false);
                 match fetch_pod_logs(&project, &cfg, ns, name, container, previous) {
-                    Ok(logs) => Self::post_detail(logs, None, false),
-                    Err(e) => Self::post_detail(e.to_string(), Some(e.to_string()), true),
+                    Ok(logs) => Self::post_detail_meta(
+                        logs,
+                        None,
+                        false,
+                        Some("pod-logs"),
+                        Some(("Pod", ns, name)),
+                        Some(&cfg.context),
+                    ),
+                    Err(e) => Self::post_detail_meta(
+                        e.to_string(),
+                        Some(e.to_string()),
+                        true,
+                        Some("pod-logs"),
+                        Some(("Pod", ns, name)),
+                        Some(&cfg.context),
+                    ),
                 }
             }
             "follow-logs" => {
@@ -1983,7 +2090,14 @@ impl KubernetesPlugin {
                 {
                     let msg = e.to_string();
                     host::notify(NotificationLevel::Error, "Kubernetes Pod Shell", &msg);
-                    Self::post_detail(msg.clone(), Some(msg), true);
+                    Self::post_detail_meta(
+                        msg.clone(),
+                        Some(msg),
+                        true,
+                        Some("exec-shell"),
+                        Some(("Pod", ns, name)),
+                        Some(&cfg.context),
+                    );
                 }
             }
             "debug-shell" => {
@@ -2012,6 +2126,7 @@ impl KubernetesPlugin {
                     if let Ok(out) = inspect_cluster_resource_json(proj, &cfg, "Pod", ns, name) {
                         let msg = json!({
                             "op": "resource-json",
+                            "context": cfg.context,
                             "kind": "Pod",
                             "namespace": ns,
                             "name": name,
@@ -2101,9 +2216,23 @@ impl KubernetesPlugin {
                     Ok(msg) => {
                         self.refresh_cluster(&project);
                         self.post_state(ctx);
-                        Self::post_detail(msg.clone(), Some(msg), false);
+                        Self::post_detail_meta(
+                            msg.clone(),
+                            Some(msg),
+                            false,
+                            Some("scale"),
+                            Some((kind, ns, name)),
+                            Some(&cfg.context),
+                        );
                     }
-                    Err(e) => Self::post_detail(e.to_string(), Some(e.to_string()), true),
+                    Err(e) => Self::post_detail_meta(
+                        e.to_string(),
+                        Some(e.to_string()),
+                        true,
+                        Some("scale"),
+                        Some((kind, ns, name)),
+                        Some(&cfg.context),
+                    ),
                 }
             }
             "restart" => {
@@ -2122,9 +2251,23 @@ impl KubernetesPlugin {
                     Ok(msg) => {
                         self.refresh_cluster(&project);
                         self.post_state(ctx);
-                        Self::post_detail(msg.clone(), Some(msg), false);
+                        Self::post_detail_meta(
+                            msg.clone(),
+                            Some(msg),
+                            false,
+                            Some("restart"),
+                            Some((kind, ns, name)),
+                            Some(&cfg.context),
+                        );
                     }
-                    Err(e) => Self::post_detail(e.to_string(), Some(e.to_string()), true),
+                    Err(e) => Self::post_detail_meta(
+                        e.to_string(),
+                        Some(e.to_string()),
+                        true,
+                        Some("restart"),
+                        Some((kind, ns, name)),
+                        Some(&cfg.context),
+                    ),
                 }
             }
             "copy-yaml" => {
@@ -2135,10 +2278,13 @@ impl KubernetesPlugin {
                 let name = v.get("name").and_then(Value::as_str).unwrap_or("");
                 let yaml = inspect_cluster_resource(&project, &cfg, kind, ns, name, true)?;
                 host::copy_to_clipboard(&yaml)?;
-                Self::post_detail(
+                Self::post_detail_meta(
                     yaml,
                     Some(format!("Copied {kind}/{name} YAML to clipboard")),
                     false,
+                    Some("copy-yaml"),
+                    Some((kind, ns, name)),
+                    Some(&cfg.context),
                 );
             }
             "apply-yaml" | "diff-yaml" => {
@@ -2172,6 +2318,15 @@ impl KubernetesPlugin {
                 let project = resolve_project(ctx)?;
                 let mut cfg = KubeConfigState::load();
                 self.ensure_catalog_loaded(&project, &mut cfg);
+                if let Some(req_ctx) = v
+                    .get("context")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    && !cfg.context.trim().is_empty()
+                    && req_ctx != cfg.context.trim()
+                {
+                    return Ok(());
+                }
                 let kind = v.get("kind").and_then(Value::as_str).unwrap_or("Pod");
                 let ns = v.get("namespace").and_then(Value::as_str).unwrap_or("");
                 let name = v.get("name").and_then(Value::as_str).unwrap_or("");
@@ -2189,9 +2344,23 @@ impl KubernetesPlugin {
                             fetch_category_into_snapshot(&project, &cfg, snap, kind);
                         }
                         self.post_snapshot(false);
-                        Self::post_detail(msg.clone(), Some(msg), false);
+                        Self::post_detail_meta(
+                            msg.clone(),
+                            Some(msg),
+                            false,
+                            Some("delete"),
+                            Some((kind, ns, name)),
+                            Some(&cfg.context),
+                        );
                     }
-                    Err(e) => Self::post_detail(e.to_string(), Some(e.to_string()), true),
+                    Err(e) => Self::post_detail_meta(
+                        e.to_string(),
+                        Some(e.to_string()),
+                        true,
+                        Some("delete"),
+                        Some((kind, ns, name)),
+                        Some(&cfg.context),
+                    ),
                 }
             }
             "delete-batch" => {
@@ -2278,6 +2447,7 @@ impl KubernetesPlugin {
                         {
                             let jmsg = json!({
                                 "op": "resource-json",
+                                "context": cfg.context,
                                 "kind": "Node",
                                 "namespace": "",
                                 "name": name,
@@ -2286,9 +2456,23 @@ impl KubernetesPlugin {
                             let _ = host::post_view_message(VIEW_ID, &jmsg.to_string());
                         }
                         host::notify(NotificationLevel::Info, "Kubernetes Node", &msg);
-                        Self::post_detail(msg.clone(), Some(msg), false);
+                        Self::post_detail_meta(
+                            msg.clone(),
+                            Some(msg),
+                            false,
+                            Some("cordon-node"),
+                            Some(("Node", "", name)),
+                            Some(&cfg.context),
+                        );
                     }
-                    Err(e) => Self::post_detail(e.to_string(), Some(e.to_string()), true),
+                    Err(e) => Self::post_detail_meta(
+                        e.to_string(),
+                        Some(e.to_string()),
+                        true,
+                        Some("cordon-node"),
+                        Some(("Node", "", name)),
+                        Some(&cfg.context),
+                    ),
                 }
             }
             "drain-node" => {
@@ -2307,6 +2491,7 @@ impl KubernetesPlugin {
                         {
                             let jmsg = json!({
                                 "op": "resource-json",
+                                "context": cfg.context,
                                 "kind": "Node",
                                 "namespace": "",
                                 "name": name,
@@ -2315,9 +2500,23 @@ impl KubernetesPlugin {
                             let _ = host::post_view_message(VIEW_ID, &jmsg.to_string());
                         }
                         host::notify(NotificationLevel::Info, "Kubernetes Node Drain", &msg);
-                        Self::post_detail(msg.clone(), Some(msg), false);
+                        Self::post_detail_meta(
+                            msg.clone(),
+                            Some(msg),
+                            false,
+                            Some("drain-node"),
+                            Some(("Node", "", name)),
+                            Some(&cfg.context),
+                        );
                     }
-                    Err(e) => Self::post_detail(e.to_string(), Some(e.to_string()), true),
+                    Err(e) => Self::post_detail_meta(
+                        e.to_string(),
+                        Some(e.to_string()),
+                        true,
+                        Some("drain-node"),
+                        Some(("Node", "", name)),
+                        Some(&cfg.context),
+                    ),
                 }
             }
             "trigger-cronjob" => {
@@ -2345,9 +2544,23 @@ impl KubernetesPlugin {
                             let _ = host::post_view_message(VIEW_ID, &extras.to_string());
                         }
                         host::notify(NotificationLevel::Info, "Kubernetes CronJob", &msg);
-                        Self::post_detail(msg.clone(), Some(msg), false);
+                        Self::post_detail_meta(
+                            msg.clone(),
+                            Some(msg),
+                            false,
+                            Some("trigger-cronjob"),
+                            Some(("CronJob", ns, name)),
+                            Some(&cfg.context),
+                        );
                     }
-                    Err(e) => Self::post_detail(e.to_string(), Some(e.to_string()), true),
+                    Err(e) => Self::post_detail_meta(
+                        e.to_string(),
+                        Some(e.to_string()),
+                        true,
+                        Some("trigger-cronjob"),
+                        Some(("CronJob", ns, name)),
+                        Some(&cfg.context),
+                    ),
                 }
             }
             "suspend-cronjob" => {
@@ -2371,6 +2584,7 @@ impl KubernetesPlugin {
                         {
                             let jmsg = json!({
                                 "op": "resource-json",
+                                "context": cfg.context,
                                 "kind": "CronJob",
                                 "namespace": ns,
                                 "name": name,
@@ -2379,9 +2593,23 @@ impl KubernetesPlugin {
                             let _ = host::post_view_message(VIEW_ID, &jmsg.to_string());
                         }
                         host::notify(NotificationLevel::Info, "Kubernetes CronJob", &msg);
-                        Self::post_detail(msg.clone(), Some(msg), false);
+                        Self::post_detail_meta(
+                            msg.clone(),
+                            Some(msg),
+                            false,
+                            Some("suspend-cronjob"),
+                            Some(("CronJob", ns, name)),
+                            Some(&cfg.context),
+                        );
                     }
-                    Err(e) => Self::post_detail(e.to_string(), Some(e.to_string()), true),
+                    Err(e) => Self::post_detail_meta(
+                        e.to_string(),
+                        Some(e.to_string()),
+                        true,
+                        Some("suspend-cronjob"),
+                        Some(("CronJob", ns, name)),
+                        Some(&cfg.context),
+                    ),
                 }
             }
             "helm-detail" => {
@@ -2394,8 +2622,22 @@ impl KubernetesPlugin {
                 let name = v.get("name").and_then(Value::as_str).unwrap_or("");
                 let sub = v.get("sub").and_then(Value::as_str).unwrap_or("values");
                 match fetch_helm_release_detail(&project, &cfg, ns, name, sub) {
-                    Ok(out) => Self::post_detail(out, None, false),
-                    Err(e) => Self::post_detail(e.to_string(), Some(e.to_string()), true),
+                    Ok(out) => Self::post_detail_meta(
+                        out,
+                        None,
+                        false,
+                        Some("helm-detail"),
+                        Some(("HelmRelease", ns, name)),
+                        Some(&cfg.context),
+                    ),
+                    Err(e) => Self::post_detail_meta(
+                        e.to_string(),
+                        Some(e.to_string()),
+                        true,
+                        Some("helm-detail"),
+                        Some(("HelmRelease", ns, name)),
+                        Some(&cfg.context),
+                    ),
                 }
             }
             "open-location" => {
@@ -2466,6 +2708,10 @@ impl KubernetesPlugin {
                         );
                         let msg = json!({
                             "op": "resource-yaml-ready",
+                            "context": cfg.context,
+                            "kind": kind,
+                            "namespace": ns,
+                            "name": name,
                             "key": key,
                             "title": title,
                             "fileName": format!("{name}.yaml"),
@@ -2473,7 +2719,14 @@ impl KubernetesPlugin {
                         });
                         let _ = host::post_view_message(VIEW_ID, &msg.to_string());
                     }
-                    Err(e) => Self::post_detail(e.to_string(), Some(e.to_string()), true),
+                    Err(e) => Self::post_detail_meta(
+                        e.to_string(),
+                        Some(e.to_string()),
+                        true,
+                        Some("open-resource-yaml"),
+                        Some((kind, ns, name)),
+                        Some(&cfg.context),
+                    ),
                 }
             }
             "content-tab-action" => {
@@ -7801,5 +8054,131 @@ container_fs_writes_bytes_total{container="",device="/dev/nvme0n1",id="/",image=
         assert!(!kubectl::is_valid_k8s_kind("--server"));
         assert!(!kubectl::is_valid_k8s_api_group("-evil.io"));
         assert!(!kubectl::is_valid_k8s_api_version("apps/v1/extra"));
+    }
+
+    #[test]
+    fn inspect_json_error_tags_resource_metadata_drops_stale_context_and_pins_pod_metrics_by_uid() {
+        use std::sync::{Arc, Mutex};
+
+        let seen_cmds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen_cmds.clone();
+
+        let host = install_mock_with_kubectl();
+        host.on_process("kubectl", move |args, _stdin| {
+            seen_cb.lock().unwrap().push(args.to_vec());
+            let joined = args.join(" ");
+            if joined.contains("config view") {
+                return Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: KUBECONFIG_JSON.to_owned(),
+                    stderr: String::new(),
+                });
+            }
+            if joined.contains("get -o json -- pod worker-02") {
+                return Ok(ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: "Error from server (NotFound): pods \"worker-02\" not found\n".into(),
+                });
+            }
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = KubernetesPlugin::default();
+
+        // 1. NotFound error from inspect-json includes sourceOp, resource identity, and active context
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"inspect-json","context":"prod-east","kind":"Pod","namespace":"analytics","name":"worker-02"}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        let err_msg: Value = serde_json::from_str(
+            &host
+                .view_messages()
+                .into_iter()
+                .rev()
+                .find(|(_, raw)| raw.contains(r#""op":"detail""#) && raw.contains("NotFound"))
+                .expect("tagged detail error")
+                .1,
+        )
+        .unwrap();
+        assert_eq!(err_msg["error"], true);
+        assert_eq!(err_msg["sourceOp"], "inspect-json");
+        assert_eq!(err_msg["kind"], "Pod");
+        assert_eq!(err_msg["namespace"], "analytics");
+        assert_eq!(err_msg["name"], "worker-02");
+        assert_eq!(err_msg["context"], "prod-east");
+
+        // 2. Stale cross-context inspect-json is dropped without invoking kubectl get
+        seen_cmds.lock().unwrap().clear();
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"op":"inspect-json","context":"other-cluster","kind":"Pod","namespace":"analytics","name":"worker-02"}"#
+                        .into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        let get_cmds: Vec<Vec<String>> = seen_cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|args| args.iter().any(|a| a == "get"))
+            .cloned()
+            .collect();
+        assert!(
+            get_cmds.is_empty(),
+            "stale cross-context inspect-json must not invoke kubectl get: {get_cmds:?}"
+        );
+
+        // 3. Kubelet /stats/summary parser pins Pod metrics to expected_uid when old and new
+        //    pods share the same name on the same node, and refuses mismatched UIDs.
+        let summary = br#"{
+            "pods": [
+                {
+                    "podRef": {"name": "worker-02", "namespace": "analytics", "uid": "uid-old"},
+                    "memory": {"workingSetBytes": 3900000}
+                },
+                {
+                    "podRef": {"name": "worker-02", "namespace": "analytics", "uid": "uid-new"},
+                    "memory": {"workingSetBytes": 512000}
+                }
+            ]
+        }"#;
+        let new_sample = kubectl::parse_kubelet_pod_metrics_sample_with_uid(
+            summary,
+            "analytics",
+            "worker-02",
+            Some("uid-new"),
+            1_700_000_000_000,
+        )
+        .unwrap()
+        .expect("matching new pod sample");
+        assert_eq!(new_sample.pod_uid.as_deref(), Some("uid-new"));
+        assert_eq!(new_sample.mem_used_bytes, Some(512_000.0));
+
+        let missing_uid = kubectl::parse_kubelet_pod_metrics_sample_with_uid(
+            summary,
+            "analytics",
+            "worker-02",
+            Some("uid-third"),
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert!(
+            missing_uid.is_none(),
+            "must not return metrics from a different pod UID"
+        );
     }
 }
