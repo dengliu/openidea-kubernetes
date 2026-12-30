@@ -1,14 +1,14 @@
 id = "dengliu.kubernetes"
 name = "Kubernetes"
-version = "0.4.6"
+version = "0.4.7"
 icon = "icons/kubernetes-logo.svg"
 description = "Manage Kubernetes clusters, Helm releases and Kustomize overlays: cluster explorer with live Pod logs, shell and port-forward, YAML completion, cross-resource navigation, gutter markers, manifest inspections, and MCP tools."
 authors = ["Deng Liu"]
 homepage = "https://github.com/dengliu/openidea-kubernetes"
 license = "Apache-2.0"
-change-notes = "0.4.6 — validate resource type, name, and namespace and pass `--` option termination before positional kubectl/helm arguments across shared delete and mutation builders (preventing flag injection such as `name: --all`); includes all 0.4.5 stale NotFound banner auto-clear, watch reconciliation, and UID-scoped Pod metrics fixes."
+change-notes = "0.4.7 — add marketplace screenshots and animated Cluster Explorer workflow preview (plugin API 1.26); includes all 0.4.6 security hardening and Pod metrics fixes."
 categories = ["tools", "frameworks"]
-engines.openidea = "^1.8"
+engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 activation = [
     "on-startup-finished",
@@ -20,6 +20,26 @@ activation = [
     "on-event:files-changed",
     "on-command:*",
 ]
+
+[[screenshots]]
+path = "screenshots/cluster-explorer-pods.png"
+alt = "Kubernetes Cluster Explorer listing Pods across namespaces with the Details Drawer showing live 2x2 CPU, Memory, Filesystem, and Network I/O charts"
+
+[[screenshots]]
+path = "screenshots/cluster-workflow-demo.webp"
+alt = "Animated demo: inspecting Nodes and Pods in Cluster Explorer, opening live Pod metrics, and streaming Pod Logs in a native editor tab"
+
+[[screenshots]]
+path = "screenshots/yaml-helm-intelligence.png"
+alt = "YAML, Helm, and Kustomize editor intelligence with custom file and folder icons, cross-resource gutter markers, manifest inspections, and Quick Fix preview"
+
+[[screenshots]]
+path = "screenshots/pod-logs-and-terminal.png"
+alt = "Real-time streaming Pod Logs editor tab paired with an interactive Pod container shell in OpenIDEA's native Terminal and the Cluster Explorer"
+
+[[screenshots]]
+path = "screenshots/helm-releases.png"
+alt = "Helm Releases across namespaces with the Release Details Drawer alongside a Helm chart template with syntax highlighting and gutter navigation markers"
 
 [capabilities]
 required = [
